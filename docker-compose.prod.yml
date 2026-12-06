@@ -31,6 +31,7 @@ services:
       MAIL_PORT:   ${MAIL_PORT:-587}
       MAIL_USER:   ${MAIL_USER:-}
       MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+      MAIL_FROM:   ${MAIL_FROM:-alerts@pulseops.local}
       SPRING_MAIL_PROPERTIES_MAIL_SMTP_AUTH: ${MAIL_SMTP_AUTH:-false}
       SPRING_MAIL_PROPERTIES_MAIL_SMTP_STARTTLS_ENABLE: ${MAIL_STARTTLS:-false}
     depends_on:

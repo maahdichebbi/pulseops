@@ -22,9 +22,12 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 class NotificationServiceTest {
 
-    @Mock private JavaMailSender mailSender;
-    @Mock private NotificationLogRepository notificationLogRepository;
-    @Mock private UserRepository userRepository;
+    @Mock
+    private JavaMailSender mailSender;
+    @Mock
+    private NotificationLogRepository notificationLogRepository;
+    @Mock
+    private UserRepository userRepository;
 
     private NotificationService notificationService;
 
@@ -33,7 +36,8 @@ class NotificationServiceTest {
         // Inject no-op sleeper so retry tests run instantaneously
         notificationService = new NotificationService(
                 mailSender, notificationLogRepository, userRepository,
-                "alerts@pulseops.local", millis -> {});
+                "alerts@pulseops.local", millis -> {
+                });
     }
 
     private Monitor buildMonitor() {
@@ -111,5 +115,20 @@ class NotificationServiceTest {
         assertThat(log.getStatus()).isEqualTo(NotificationLog.DeliveryStatus.FAILED);
         assertThat(log.getAttempts()).isEqualTo(3);
         assertThat(log.getErrorMessage()).contains("SMTP down");
+    }
+
+    @Test
+    void notifyIncidentOpened_demoAccount_skipsSending() {
+        User demo = new User();
+        demo.setEmail("demo@pulseops.dev");
+        demo.setPasswordHash("hashed");
+        when(userRepository.findById(10L)).thenReturn(Optional.of(demo));
+
+        Incident incident = Incident.open(1L, 10L, 3, "HTTP 503");
+
+        notificationService.notifyIncidentOpened(buildMonitor(), incident);
+
+        verifyNoInteractions(mailSender);
+        verifyNoInteractions(notificationLogRepository);
     }
 }

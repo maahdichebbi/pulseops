@@ -123,6 +123,10 @@ public class NotificationService {
         }
 
         String recipient = userOpt.get().getEmail();
+        if ("demo@pulseops.dev".equalsIgnoreCase(recipient)) {
+            log.debug("Skipping {} email for shared demo account on incident {}", eventType, incidentId);
+            return;
+        }
         SimpleMailMessage message = new SimpleMailMessage();
         message.setFrom(fromAddress);
         message.setTo(recipient);
