@@ -65,6 +65,40 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
 
   return (
     <div className="auth-shell">
+      <svg
+        className="auth-pulse-bg"
+        viewBox="0 0 1200 240"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <path
+          d="M0 130 H390 L425 130 L448 82 L474 176 L498 102 L516 130 H680 L710 130 L732 94 L754 162 L774 112 L790 130 H1200"
+          fill="none"
+          stroke="url(#authPulseGrad)"
+          strokeWidth="2"
+          strokeOpacity="0.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          className="auth-pulse-sweep"
+          d="M0 130 H390 L425 130 L448 82 L474 176 L498 102 L516 130 H680 L710 130 L732 94 L754 162 L774 112 L790 130 H1200"
+          fill="none"
+          stroke="#34d399"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <defs>
+          <linearGradient id="authPulseGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor="#10b981" stopOpacity="0" />
+            <stop offset="35%" stopColor="#10b981" stopOpacity="0.45" />
+            <stop offset="50%" stopColor="#34d399" stopOpacity="0.7" />
+            <stop offset="65%" stopColor="#10b981" stopOpacity="0.45" />
+            <stop offset="100%" stopColor="#10b981" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+      </svg>
       <div className="auth-panel">
         <div className="auth-header-wrap">
           <div className="auth-header">
@@ -81,7 +115,7 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
 
         <div className="card auth-card">
           <div className="auth-heading">
-            <h1>{mode === 'login' ? 'Sign in to console' : 'Create operator account'}</h1>
+            <h1>{mode === 'login' ? 'Sign in' : 'Create your account'}</h1>
             <p className="muted">
               {mode === 'login'
                 ? 'Enter your credentials to view live endpoint status.'
@@ -117,6 +151,9 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="operator@domain.com"
               />
+              {mode === 'register' && (
+                <span className="field-hint">We'll email you when your sites go down</span>
+              )}
             </label>
 
             <div className="field">
@@ -140,7 +177,7 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
                   onKeyDown={handlePasswordKey}
                   onKeyUp={handlePasswordKey}
                   onBlur={() => setCapsLockOn(false)}
-                  placeholder="At least 8 characters"
+                  placeholder={mode === 'login' ? 'Your password' : 'At least 8 characters'}
                 />
                 <button
                   type="button"
@@ -163,6 +200,16 @@ export function AuthForm({ onAuthenticated }: AuthFormProps) {
                   )}
                 </button>
               </div>
+              {mode === 'register' && (
+                <ul className="password-rules" aria-live="polite">
+                  <li className={password.length >= 8 ? 'rule-ok' : 'rule-pending'}>
+                    {password.length >= 8 ? '✓' : '·'} At least 8 characters
+                  </li>
+                  <li className={password.length <= 72 ? 'rule-ok' : 'rule-bad'}>
+                    {password.length <= 72 ? '✓' : '✕'} Maximum 72 characters
+                  </li>
+                </ul>
+              )}
             </div>
 
             {error && (

@@ -120,6 +120,15 @@ public class MonitorController {
     }
 
     /**
+     * POST /api/v1/monitors/{id}/check
+     * Run an immediate on-demand probe and return the updated monitor snapshot.
+     */
+    @PostMapping("/{id}/check")
+    public MonitorResponse checkNow(Authentication auth, @PathVariable Long id) {
+        return monitorService.checkNow(id, userId(auth));
+    }
+
+    /**
      * GET /api/v1/monitors/{id}/results
      * Paginated check history for a monitor (newest first).
      */

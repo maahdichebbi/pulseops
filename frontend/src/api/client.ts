@@ -109,6 +109,9 @@ export const monitorsApi = {
   resume: (id: number) =>
     apiFetch<Monitor>(`/api/v1/monitors/${id}/resume`, { method: 'POST' }),
 
+  checkNow: (id: number) =>
+    apiFetch<Monitor>(`/api/v1/monitors/${id}/check`, { method: 'POST' }),
+
   remove: (id: number) =>
     apiFetch<void>(`/api/v1/monitors/${id}`, { method: 'DELETE' }),
 

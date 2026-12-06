@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { geoNaturalEarth1, geoPath } from 'd3-geo';
+import { geoDistance, geoGraticule10, geoMercator, geoPath } from 'd3-geo';
 import { feature } from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
 import worldAtlas from 'world-atlas/countries-110m.json';
@@ -192,16 +192,19 @@ function LatencySparkline({ results }: { results: CheckResult[] }) {
         })}
       </svg>
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }} className="muted mono">
+      <div
+        style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}
+        className="muted mono"
+        title={hasCappedSpikes ? `Y-axis capped at ${yMax} ms so spikes don't flatten the chart` : undefined}
+      >
         <span>min {min} ms</span>
-        <span>
-          {points.length} samples{hasCappedSpikes ? ` · y-axis capped at ${yMax} ms` : ''}
-        </span>
         <span>max {max} ms</span>
       </div>
     </div>
   );
 }
+
+const PROBE_COORDS: [number, number] = [16.3738, 48.2082]; // Azure Austria East (Vienna)
 
 /**
  * Real Natural Earth world map plotting the resolved target server coordinates.
@@ -209,29 +212,80 @@ function LatencySparkline({ results }: { results: CheckResult[] }) {
 function ServerWorldMap({ monitor }: { monitor: Monitor }) {
   const hasCoords = monitor.geoLat != null && monitor.geoLon != null;
 
-  const { countryPaths, pin } = useMemo(() => {
-    const width = 640;
-    const height = 300;
-    const projection = geoNaturalEarth1()
-      .scale(116)
-      .translate([width / 2, height / 2 + 12]);
-    const pathGen = geoPath(projection);
+  const { countryPaths, graticulePath, pin, probePin, arcPath, distanceKm } =
+    useMemo(() => {
+      const width = 640;
+      const height = 300;
+      const projection = geoMercator();
 
-    const topology = worldAtlas as unknown as Topology<{
-      countries: GeometryCollection;
-    }>;
-    const countries = feature(topology, topology.objects.countries);
-    const paths = countries.features.map((f, idx) => ({
-      id: f.id ?? idx,
-      d: pathGen(f) ?? '',
-    }));
+      if (hasCoords) {
+        const route = {
+          type: 'LineString' as const,
+          coordinates: [PROBE_COORDS, [monitor.geoLon!, monitor.geoLat!]] as [number, number][],
+        };
+        projection.fitExtent(
+          [
+            [115, 58],
+            [width - 115, height - 72],
+          ],
+          route
+        );
+        if (projection.scale() > 420) {
+          const midLon = (PROBE_COORDS[0] + monitor.geoLon!) / 2;
+          const midLat = (PROBE_COORDS[1] + monitor.geoLat!) / 2;
+          projection
+            .scale(420)
+            .center([midLon, midLat])
+            .translate([width / 2, height / 2]);
+        } else if (projection.scale() < 95) {
+          projection.scale(95);
+        }
+      } else {
+        projection.scale(105).center([10, 25]).translate([width / 2, height / 2]);
+      }
 
-    const projected = hasCoords
-      ? projection([monitor.geoLon!, monitor.geoLat!])
-      : null;
+      const pathGen = geoPath(projection);
 
-    return { countryPaths: paths, pin: projected };
-  }, [hasCoords, monitor.geoLat, monitor.geoLon]);
+      const topology = worldAtlas as unknown as Topology<{
+        countries: GeometryCollection;
+      }>;
+      const countries = feature(topology, topology.objects.countries);
+      const paths = countries.features
+        .filter((f) => String(f.id) !== '010') // Hide Antarctica on Mercator
+        .map((f, idx) => ({
+          id: f.id ?? idx,
+          d: pathGen(f) ?? '',
+        }));
+
+      const graticule = pathGen(geoGraticule10()) ?? '';
+
+      const projected = hasCoords
+        ? projection([monitor.geoLon!, monitor.geoLat!])
+        : null;
+      const probe = projection(PROBE_COORDS);
+      let arc: string | null = null;
+      if (probe && projected) {
+        const dx = projected[0] - probe[0];
+        const dy = projected[1] - probe[1];
+        const distPx = Math.hypot(dx, dy);
+        const lift = Math.min(75, Math.max(22, distPx * 0.24));
+        const mx = (probe[0] + projected[0]) / 2;
+        const my = (probe[1] + projected[1]) / 2 - lift;
+        arc = `M ${probe[0].toFixed(1)} ${probe[1].toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${projected[0].toFixed(1)} ${projected[1].toFixed(1)}`;
+      }
+      const dist = hasCoords
+        ? Math.round(geoDistance(PROBE_COORDS, [monitor.geoLon!, monitor.geoLat!]) * 6371)
+        : null;
+
+      return {
+        countryPaths: paths,
+        graticulePath: graticule,
+        pin: projected,
+        probePin: probe,
+        arcPath: arc,
+        distanceKm: dist,
+      };
+    }, [hasCoords, monitor.geoLat, monitor.geoLon]);
 
   const pinColor =
     !monitor.enabled
@@ -253,27 +307,89 @@ function ServerWorldMap({ monitor }: { monitor: Monitor }) {
         </span>
       </div>
 
-      <svg
-        viewBox="0 0 640 300"
-        style={{
-          width: '100%',
-          height: '210px',
-          background: '#090b0f',
-          borderRadius: '6px',
-          border: '1px solid #202634',
-        }}
-      >
+      <div className="map-stage">
+        <svg
+          viewBox="0 0 640 300"
+          style={{
+            display: 'block',
+            width: '100%',
+            height: 'auto',
+            aspectRatio: '640 / 300',
+            background: 'radial-gradient(circle at 50% 45%, #0e1624 0%, #070a10 85%)',
+            borderRadius: '10px',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
+          }}
+        >
+        <defs>
+          <radialGradient id="oceanGrad" cx="50%" cy="45%" r="60%">
+            <stop offset="0%" stopColor="#111b2c" />
+            <stop offset="100%" stopColor="#070a11" />
+          </radialGradient>
+          {probePin && pin && (
+            <linearGradient
+              id="routeBeam"
+              gradientUnits="userSpaceOnUse"
+              x1={probePin[0]}
+              y1={probePin[1]}
+              x2={pin[0]}
+              y2={pin[1]}
+            >
+              <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.85" />
+              <stop offset="100%" stopColor={pinColor} stopOpacity="0.95" />
+            </linearGradient>
+          )}
+        </defs>
+
+        <path d={graticulePath} fill="none" stroke="#162134" strokeWidth="0.55" />
+
         <g>
           {countryPaths.map((c) => (
             <path
               key={c.id}
               d={c.d}
-              fill="#151b28"
-              stroke="#242d40"
-              strokeWidth="0.6"
+              fill="#192336"
+              stroke="#2b3a55"
+              strokeWidth="0.65"
             />
           ))}
         </g>
+
+        {arcPath && (
+          <g>
+            <path
+              d={arcPath}
+              fill="none"
+              stroke="url(#routeBeam)"
+              strokeOpacity="0.55"
+              strokeWidth="1.4"
+              strokeDasharray="3 4"
+              strokeLinecap="round"
+            />
+            <g
+              className="route-packet"
+              style={{ offsetPath: `path("${arcPath}")` }}
+            >
+              <circle r="5" fill={pinColor} fillOpacity="0.22" />
+              <circle r="2.4" fill={pinColor} stroke="#090b0f" strokeWidth="0.8" />
+            </g>
+          </g>
+        )}
+
+        {probePin && (
+          <g>
+            <circle cx={probePin[0]} cy={probePin[1]} r="6.5" fill="#38bdf8" fillOpacity="0.16" />
+            <circle cx={probePin[0]} cy={probePin[1]} r="3.5" fill="#38bdf8" stroke="#090b0f" strokeWidth="1.2" />
+            <text
+              x={probePin[0] + 9}
+              y={probePin[1] + 3}
+              fill="#7dd3fc"
+              fontSize="8.5"
+              fontFamily="var(--font-mono)"
+            >
+              Austria East
+            </text>
+          </g>
+        )}
 
         {pin && (
           <g>
@@ -291,18 +407,38 @@ function ServerWorldMap({ monitor }: { monitor: Monitor }) {
             <circle cx={pin[0]} cy={pin[1]} r="4.5" fill={pinColor} stroke="#090b0f" strokeWidth="1.5" />
           </g>
         )}
-      </svg>
+        </svg>
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem' }}>
-        <span>{locationLabel || 'Location pending next check'}</span>
-        {hasCoords && (
-          <span className="mono muted">
-            {monitor.geoLat!.toFixed(2)}, {monitor.geoLon!.toFixed(2)}
-          </span>
+        {distanceKm != null && (
+          <div className="map-hud mono">
+            Vienna → {locationLabel || 'Target'} · {distanceKm.toLocaleString()} km
+            {monitor.lastResponseMs != null ? ` · ${monitor.lastResponseMs} ms` : ''}
+          </div>
         )}
       </div>
+
+      {!hasCoords && (
+        <div className="muted" style={{ fontSize: '0.78rem' }}>
+          Location pending next check
+        </div>
+      )}
     </div>
   );
+}
+
+function formatFriendlyDate(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function historyCaveat(createdAt: string, windowHours: number): string | null {
+  const ageHours = Math.max(1, Math.floor((Date.now() - new Date(createdAt).getTime()) / 3_600_000));
+  if (ageHours >= windowHours) return null;
+  return `based on ${ageHours} ${ageHours === 1 ? 'hour' : 'hours'} of history`;
 }
 
 export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps) {
@@ -311,6 +447,7 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [hoveredCheck, setHoveredCheck] = useState<CheckResult | null>(null);
 
   async function loadDetail(showSpinner: boolean) {
@@ -342,6 +479,16 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
     }
   }
 
+  async function handleCheckNow() {
+    setChecking(true);
+    try {
+      await monitorsApi.checkNow(monitor.id);
+      await Promise.all([onRefresh(), loadDetail(false)]);
+    } finally {
+      setChecking(false);
+    }
+  }
+
   function formatPct(pct: number | null | undefined) {
     return pct == null ? '—' : `${pct.toFixed(2)}%`;
   }
@@ -349,24 +496,57 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
   const bars = [...results].slice(0, 30).reverse();
 
   return (
-    <div className="stack-lg">
+    <div className="stack-lg dash-enter">
       <div className="detail-topbar">
         <button type="button" className="btn-ghost" onClick={onBack}>
           ← All monitors
         </button>
-        <button
-          type="button"
-          className="btn-ghost"
-          disabled={refreshing}
-          onClick={handleRefresh}
-        >
-          {refreshing ? 'Syncing...' : 'Refresh'}
-        </button>
+        <div className="toolbar">
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={checking}
+            onClick={handleCheckNow}
+          >
+            {checking ? 'Checking...' : 'Check now'}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={refreshing}
+            onClick={handleRefresh}
+          >
+            {refreshing ? 'Syncing...' : 'Refresh'}
+          </button>
+        </div>
       </div>
 
       <div className="detail-header">
         <div>
-          <h2 style={{ margin: 0 }}>{monitor.name}</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0 }}>{monitor.name}</h2>
+            {!monitor.enabled ? (
+              <span className="badge badge-paused">
+                <span className="dot dot-paused" />
+                PAUSED
+              </span>
+            ) : monitor.lastStatus === 'UP' ? (
+              <span className="badge badge-up">
+                <span className="dot dot-up" />
+                UP
+              </span>
+            ) : monitor.lastStatus === 'DOWN' ? (
+              <span className="badge badge-down">
+                <span className="dot dot-down" />
+                DOWN
+              </span>
+            ) : (
+              <span className="badge badge-degraded">
+                <span className="dot dot-degraded" />
+                PENDING
+              </span>
+            )}
+          </div>
           <a
             href={monitor.url}
             target="_blank"
@@ -378,7 +558,8 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
           </a>
         </div>
         <span className="mono muted" style={{ fontSize: '0.78rem' }}>
-          {monitor.intervalMinutes}m interval · {monitor.timeoutSeconds}s timeout · {monitor.failureThreshold}x threshold
+          {monitor.intervalMinutes}m interval · {monitor.timeoutSeconds}s timeout · Alerts after{' '}
+          {monitor.failureThreshold} failed {monitor.failureThreshold === 1 ? 'check' : 'checks'}
         </span>
       </div>
 
@@ -397,6 +578,9 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
                   {uptime.last24Hours.totalChecks === 0
                     ? 'Waiting for checks'
                     : `${uptime.last24Hours.successfulChecks}/${uptime.last24Hours.totalChecks} passed`}
+                  {historyCaveat(monitor.createdAt, 24)
+                    ? ` · ${historyCaveat(monitor.createdAt, 24)}`
+                    : ''}
                 </small>
               </div>
               <div className="stat-box">
@@ -406,6 +590,9 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
                   {uptime.last7Days.totalChecks === 0
                     ? 'Waiting for checks'
                     : `${uptime.last7Days.successfulChecks}/${uptime.last7Days.totalChecks} passed`}
+                  {historyCaveat(monitor.createdAt, 168)
+                    ? ` · ${historyCaveat(monitor.createdAt, 168)}`
+                    : ''}
                 </small>
               </div>
               <div className="stat-box">
@@ -415,6 +602,9 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
                   {uptime.last30Days.totalChecks === 0
                     ? 'Waiting for checks'
                     : `${uptime.last30Days.successfulChecks}/${uptime.last30Days.totalChecks} passed`}
+                  {historyCaveat(monitor.createdAt, 720)
+                    ? ` · ${historyCaveat(monitor.createdAt, 720)}`
+                    : ''}
                 </small>
               </div>
             </div>
@@ -493,7 +683,9 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
                   <tbody>
                     {results.slice(0, 15).map((r) => (
                       <tr key={r.id}>
-                        <td className="mono">{new Date(r.checkedAt).toLocaleString()}</td>
+                        <td className="mono" title={new Date(r.checkedAt).toLocaleString()}>
+                          {formatFriendlyDate(r.checkedAt)}
+                        </td>
                         <td>
                           <span className={r.success ? 'badge badge-up' : 'badge badge-down'}>
                             {r.success ? 'UP' : 'DOWN'}
@@ -539,9 +731,14 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
                             {inc.status}
                           </span>
                         </td>
-                        <td className="mono">{new Date(inc.openedAt).toLocaleString()}</td>
-                        <td className="mono">
-                          {inc.resolvedAt ? new Date(inc.resolvedAt).toLocaleString() : 'Ongoing'}
+                        <td className="mono" title={new Date(inc.openedAt).toLocaleString()}>
+                          {formatFriendlyDate(inc.openedAt)}
+                        </td>
+                        <td
+                          className="mono"
+                          title={inc.resolvedAt ? new Date(inc.resolvedAt).toLocaleString() : undefined}
+                        >
+                          {inc.resolvedAt ? formatFriendlyDate(inc.resolvedAt) : 'Ongoing'}
                         </td>
                         <td className="muted">{inc.lastError ?? '—'}</td>
                       </tr>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { authApi, clearToken, getToken, incidentsApi, monitorsApi } from './api/client';
 import type { CheckResult, Incident, Monitor, UptimeResponse, UserProfile } from './api/types';
 import { AuthForm } from './components/AuthForm';
@@ -8,6 +8,15 @@ import { MonitorDetail } from './components/MonitorDetail';
 import './App.css';
 
 type Tab = 'monitors' | 'incidents';
+
+function formatFriendlyDate(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
 
 function parseHash(): { tab: Tab; selectedId: number | null } {
   const hash = window.location.hash;
@@ -21,6 +30,34 @@ function parseHash(): { tab: Tab; selectedId: number | null } {
   return { tab: 'monitors', selectedId: null };
 }
 
+function useCountUp(target: number, durationMs = 420): number {
+  const [value, setValue] = useState(target);
+  const prevRef = useRef(0);
+
+  useEffect(() => {
+    const start = prevRef.current;
+    if (start === target) return;
+    const startTime = performance.now();
+    let rafId = 0;
+
+    function tick(now: number) {
+      const progress = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      setValue(Math.round(start + (target - start) * eased));
+      if (progress < 1) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        prevRef.current = target;
+      }
+    }
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [target, durationMs]);
+
+  return value;
+}
+
 export function App() {
   const [authenticated, setAuthenticated] = useState<boolean>(() => Boolean(getToken()));
   const [tab, setTab] = useState<Tab>(() => parseHash().tab);
@@ -30,6 +67,8 @@ export function App() {
   const [uptimeByMonitor, setUptimeByMonitor] = useState<Record<number, UptimeResponse>>({});
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(() => parseHash().selectedId);
+  const [hoveredMonitorId, setHoveredMonitorId] = useState<number | null>(null);
+  const [initialLoading, setInitialLoading] = useState<boolean>(() => Boolean(getToken()));
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
 
@@ -64,6 +103,8 @@ export function App() {
       if (!getToken()) {
         setAuthenticated(false);
       }
+    } finally {
+      setInitialLoading(false);
     }
   }, []);
 
@@ -102,6 +143,7 @@ export function App() {
     }
     setTab(nextTab);
     setSelectedId(nextSelectedId);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   function handleLogout() {
@@ -113,6 +155,8 @@ export function App() {
     setUptimeByMonitor({});
     setIncidents([]);
     setSelectedId(null);
+    setHoveredMonitorId(null);
+    setInitialLoading(false);
     setLastSyncedAt(null);
     if (window.location.hash) {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -128,13 +172,6 @@ export function App() {
     }
   }
 
-  if (!authenticated) {
-    return <AuthForm onAuthenticated={() => setAuthenticated(true)} />;
-  }
-
-  const selectedMonitor = monitors.find((m) => m.id === selectedId) ?? null;
-  const monitorNameById = new Map(monitors.map((m) => [m.id, m.name]));
-
   const activeMonitors = monitors.filter((m) => m.enabled);
   const upCount = activeMonitors.filter((m) => m.lastStatus === 'UP').length;
   const downCount = activeMonitors.filter((m) => m.lastStatus === 'DOWN').length;
@@ -148,6 +185,24 @@ export function App() {
     ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
     : null;
 
+  const animatedUp = useCountUp(initialLoading ? 0 : upCount, 550);
+  const animatedIncidents = useCountUp(initialLoading ? 0 : openIncidents, 550);
+  const animatedLatency = useCountUp(initialLoading ? 0 : (avgLatency ?? 0), 550);
+
+  if (!authenticated) {
+    return (
+      <AuthForm
+        onAuthenticated={() => {
+          setInitialLoading(true);
+          setAuthenticated(true);
+        }}
+      />
+    );
+  }
+
+  const selectedMonitor = monitors.find((m) => m.id === selectedId) ?? null;
+  const monitorNameById = new Map(monitors.map((m) => [m.id, m.name]));
+
   const heroState = downCount > 0 ? 'down' : pendingCount > 0 || monitors.length === 0 ? 'degraded' : 'up';
   const heroTitle =
     monitors.length === 0
@@ -160,6 +215,34 @@ export function App() {
 
   return (
     <div className="app-shell">
+      <svg
+        className="app-telemetry-bg"
+        viewBox="0 0 1440 900"
+        preserveAspectRatio="xMidYMid slice"
+        aria-hidden="true"
+      >
+        <defs>
+          <radialGradient id="appRadarGlow" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#10b981" stopOpacity="0.22" />
+            <stop offset="60%" stopColor="#38bdf8" stopOpacity="0.06" />
+            <stop offset="100%" stopColor="#10b981" stopOpacity="0" />
+          </radialGradient>
+          <linearGradient id="appPulseLine" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor="#10b981" stopOpacity="0" />
+            <stop offset="30%" stopColor="#10b981" stopOpacity="0.45" />
+            <stop offset="50%" stopColor="#38bdf8" stopOpacity="0.65" />
+            <stop offset="70%" stopColor="#10b981" stopOpacity="0.45" />
+            <stop offset="100%" stopColor="#10b981" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+
+        {/* Ambient radar rings */}
+        <circle cx="1220" cy="140" r="340" fill="url(#appRadarGlow)" />
+        <circle cx="1220" cy="140" r="140" fill="none" stroke="#10b981" strokeOpacity="0.14" strokeWidth="1" />
+        <circle cx="1220" cy="140" r="240" fill="none" stroke="#10b981" strokeOpacity="0.1" strokeWidth="1" strokeDasharray="4 6" />
+        <circle cx="1220" cy="140" r="340" fill="none" stroke="#38bdf8" strokeOpacity="0.08" strokeWidth="1" />
+      </svg>
+
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
@@ -228,41 +311,71 @@ export function App() {
                 </div>
                 <div className="hero-sub">
                   Dashboard syncs every 15s · Per-monitor check intervals
+                  {user ? ` · Alerts → ${user.email}` : ''}
                 </div>
               </div>
 
               <div className="hero-metrics">
                 <div className="hero-metric">
                   <span>Operational</span>
-                  <strong>{upCount}/{activeMonitors.length}</strong>
+                  {initialLoading ? (
+                    <span className="skeleton skeleton-num" />
+                  ) : (
+                    <strong>{animatedUp}/{activeMonitors.length}</strong>
+                  )}
                 </div>
                 <div className="hero-metric">
                   <span>Open incidents</span>
-                  <strong>{openIncidents}</strong>
+                  {initialLoading ? (
+                    <span className="skeleton skeleton-num" />
+                  ) : (
+                    <strong>{animatedIncidents}</strong>
+                  )}
                 </div>
                 <div className="hero-metric">
                   <span>Avg latency</span>
-                  <strong>{avgLatency != null ? `${avgLatency} ms` : '—'}</strong>
+                  {initialLoading ? (
+                    <span className="skeleton skeleton-num" />
+                  ) : (
+                    <strong>{avgLatency != null ? `${animatedLatency} ms` : '—'}</strong>
+                  )}
                 </div>
               </div>
             </section>
 
-            <div className={monitors.length > 0 ? 'dashboard-grid' : undefined}>
-              <MonitorDashboard
-                monitors={monitors}
-                recentByMonitor={recentByMonitor}
-                uptimeByMonitor={uptimeByMonitor}
-                onSelect={(id) => navigate('monitors', id)}
-                onRefresh={loadData}
-              />
+            {initialLoading ? (
+              <section className="card stack">
+                <div className="skeleton skeleton-header" />
+                <div className="skeleton skeleton-row" />
+                <div className="skeleton skeleton-row" />
+                <div className="skeleton skeleton-row" />
+                <div className="skeleton skeleton-row" />
+              </section>
+            ) : (
+              <div className={`dash-enter${monitors.length > 0 ? ' dashboard-grid' : ''}`}>
+                <MonitorDashboard
+                  monitors={monitors}
+                  recentByMonitor={recentByMonitor}
+                  uptimeByMonitor={uptimeByMonitor}
+                  hoveredMonitorId={hoveredMonitorId}
+                  onHoverMonitor={setHoveredMonitorId}
+                  onSelect={(id) => navigate('monitors', id)}
+                  onRefresh={loadData}
+                />
 
-              {monitors.length > 0 && (
-                <GlobalGlobe monitors={monitors} onSelect={(id) => navigate('monitors', id)} />
-              )}
-            </div>
+                {monitors.length > 0 && (
+                  <GlobalGlobe
+                    monitors={monitors}
+                    hoveredMonitorId={hoveredMonitorId}
+                    onHoverMonitor={setHoveredMonitorId}
+                    onSelect={(id) => navigate('monitors', id)}
+                  />
+                )}
+              </div>
+            )}
           </>
         ) : (
-          <section className="card">
+          <section className="card dash-enter">
             <div className="section-header">
               <h2>Incidents <span className="mono muted">({incidents.length})</span></h2>
               <button type="button" className="btn-ghost" onClick={loadData}>
@@ -304,9 +417,14 @@ export function App() {
                             {inc.status}
                           </span>
                         </td>
-                        <td className="mono">{new Date(inc.openedAt).toLocaleString()}</td>
-                        <td className="mono">
-                          {inc.resolvedAt ? new Date(inc.resolvedAt).toLocaleString() : 'Ongoing'}
+                        <td className="mono" title={new Date(inc.openedAt).toLocaleString()}>
+                          {formatFriendlyDate(inc.openedAt)}
+                        </td>
+                        <td
+                          className="mono"
+                          title={inc.resolvedAt ? new Date(inc.resolvedAt).toLocaleString() : undefined}
+                        >
+                          {inc.resolvedAt ? formatFriendlyDate(inc.resolvedAt) : 'Ongoing'}
                         </td>
                         <td className="muted">{inc.lastError ?? '—'}</td>
                       </tr>

@@ -5,6 +5,7 @@ import com.pulseops.exception.ResourceNotFoundException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.net.InetAddress;
@@ -22,15 +23,21 @@ public class MonitorService {
     private final CheckResultRepository checkResultRepository;
     private final SsrfValidator ssrfValidator;
     private final GeoIpService geoIpService;
+    private final HttpCheckExecutor executor;
+    private final MonitorScheduler monitorScheduler;
 
     public MonitorService(MonitorRepository monitorRepository,
                           CheckResultRepository checkResultRepository,
                           SsrfValidator ssrfValidator,
-                          GeoIpService geoIpService) {
+                          GeoIpService geoIpService,
+                          HttpCheckExecutor executor,
+                          MonitorScheduler monitorScheduler) {
         this.monitorRepository     = monitorRepository;
         this.checkResultRepository = checkResultRepository;
         this.ssrfValidator         = ssrfValidator;
         this.geoIpService          = geoIpService;
+        this.executor              = executor;
+        this.monitorScheduler      = monitorScheduler;
     }
 
     // ── Create ────────────────────────────────────────────────────────────────
@@ -172,6 +179,18 @@ public class MonitorService {
     }
 
     /** Apply all mutable fields from a create/update request to the entity. */
+    /**
+     * Execute an immediate on-demand HTTP check for the owned monitor
+     * outside a long-running DB transaction, then persist result + incident state.
+     */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public MonitorResponse checkNow(Long id, Long userId) {
+        Monitor monitor = findOwned(id, userId);
+        CheckResult result = executor.execute(monitor);
+        monitorScheduler.processResult(monitor, result);
+        return MonitorResponse.from(monitor);
+    }
+
     private void applyRequest(Monitor monitor, CreateMonitorRequest req) {
         monitor.setName(req.name());
         monitor.setUrl(req.url());

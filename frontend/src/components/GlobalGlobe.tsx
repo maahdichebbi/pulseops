@@ -7,12 +7,20 @@ import type { Monitor } from '../api/types';
 
 interface GlobalGlobeProps {
   monitors: Monitor[];
+  hoveredMonitorId?: number | null;
+  onHoverMonitor?: (id: number | null) => void;
   onSelect: (id: number) => void;
 }
 
 const SIZE = 320;
+const PROBE_COORDS: [number, number] = [16.3738, 48.2082]; // Azure Austria East (Vienna)
 
-export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
+export function GlobalGlobe({
+  monitors,
+  hoveredMonitorId = null,
+  onHoverMonitor,
+  onSelect,
+}: GlobalGlobeProps) {
   const [rotation, setRotation] = useState<[number, number]>([-15, -20]);
   const [dragging, setDragging] = useState(false);
   const [pausedSpin, setPausedSpin] = useState(false);
@@ -28,7 +36,7 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
     return () => window.clearInterval(id);
   }, [dragging, pausedSpin]);
 
-  const { landPaths, graticulePath, visiblePins } = useMemo(() => {
+  const { landPaths, graticulePath, probePoint, arcs, visiblePins } = useMemo(() => {
     const projection = geoOrthographic()
       .scale(142)
       .translate([SIZE / 2, SIZE / 2])
@@ -48,8 +56,22 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
     const grat = pathGen(geoGraticule10()) ?? '';
 
     const center: [number, number] = [-rotation[0], -rotation[1]];
-    const pins = monitors
-      .filter((m) => m.geoLat != null && m.geoLon != null)
+    const probeVisible = geoDistance(PROBE_COORDS, center) < Math.PI / 2;
+    const probe = probeVisible ? projection(PROBE_COORDS) : null;
+
+    const geoMonitors = monitors.filter((m) => m.geoLat != null && m.geoLon != null);
+
+    const arcPaths = geoMonitors
+      .map((m) => {
+        const d = pathGen({
+          type: 'LineString',
+          coordinates: [PROBE_COORDS, [m.geoLon!, m.geoLat!]],
+        });
+        return d ? { monitor: m, d } : null;
+      })
+      .filter((a): a is { monitor: Monitor; d: string } => a !== null);
+
+    const pins = geoMonitors
       .filter((m) => geoDistance([m.geoLon!, m.geoLat!], center) < Math.PI / 2)
       .map((m) => {
         const coords = projection([m.geoLon!, m.geoLat!]);
@@ -57,7 +79,13 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
       })
       .filter((p): p is { monitor: Monitor; x: number; y: number } => p !== null);
 
-    return { landPaths: land, graticulePath: grat, visiblePins: pins };
+    return {
+      landPaths: land,
+      graticulePath: grat,
+      probePoint: probe,
+      arcs: arcPaths,
+      visiblePins: pins,
+    };
   }, [monitors, rotation]);
 
   function handlePointerDown(e: PointerEvent<SVGSVGElement>) {
@@ -90,7 +118,18 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
     return '#eab308';
   }
 
-  const geolocatedCount = monitors.filter((m) => m.geoLat != null && m.geoLon != null).length;
+  const geoMonitors = monitors.filter((m) => m.geoLat != null && m.geoLon != null);
+  const geolocatedCount = geoMonitors.length;
+  const activeReadout =
+    hovered ?? monitors.find((m) => m.id === hoveredMonitorId) ?? null;
+
+  function focusEndpoint(m: Monitor) {
+    if (m.geoLon != null && m.geoLat != null) {
+      setRotation([-m.geoLon, -m.geoLat]);
+    }
+    setHovered(m);
+    onHoverMonitor?.(m.id);
+  }
 
   return (
     <section className="card globe-card">
@@ -105,18 +144,36 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
             onMouseEnter={() => setPausedSpin(true)}
-            onMouseLeave={() => { setPausedSpin(false); setHovered(null); }}
+            onMouseLeave={() => {
+              setPausedSpin(false);
+              setHovered(null);
+              onHoverMonitor?.(null);
+            }}
           >
-            {/* Earth sphere */}
+            <defs>
+              <radialGradient id="globeSphereGrad" cx="38%" cy="32%" r="68%">
+                <stop offset="0%" stopColor="#121a28" />
+                <stop offset="65%" stopColor="#090d15" />
+                <stop offset="100%" stopColor="#05070b" />
+              </radialGradient>
+              <radialGradient id="globeAtmo" cx="50%" cy="50%" r="50%">
+                <stop offset="88%" stopColor="#60a5fa" stopOpacity="0" />
+                <stop offset="94%" stopColor="#60a5fa" stopOpacity="0.09" />
+                <stop offset="100%" stopColor="#60a5fa" stopOpacity="0" />
+              </radialGradient>
+            </defs>
+
+            {/* 3D Atmosphere rim + Earth sphere */}
+            <circle cx={SIZE / 2} cy={SIZE / 2} r={147} fill="url(#globeAtmo)" />
             <circle
               cx={SIZE / 2}
               cy={SIZE / 2}
               r={142}
-              fill="#070a10"
-              stroke="#242d40"
+              fill="url(#globeSphereGrad)"
+              stroke="#2a354b"
               strokeWidth="1"
             />
-            <path d={graticulePath} fill="none" stroke="#131926" strokeWidth="0.6" />
+            <path d={graticulePath} fill="none" stroke="#151d2c" strokeWidth="0.6" />
 
             {/* Countries */}
             <g>
@@ -131,14 +188,59 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
               ))}
             </g>
 
+            {/* Great-circle probe arcs (Azure Austria East -> endpoints) */}
+            <g>
+              {arcs.map(({ monitor, d }) => {
+                const color = pinColor(monitor);
+                const isHighlighted = hoveredMonitorId === monitor.id || hovered?.id === monitor.id;
+                return (
+                  <path
+                    key={`arc-${monitor.id}`}
+                    d={d}
+                    fill="none"
+                    className="globe-arc-flow"
+                    stroke={color}
+                    strokeOpacity={isHighlighted ? 0.95 : 0.48}
+                    strokeWidth={isHighlighted ? 2.1 : 1.2}
+                    strokeLinecap="round"
+                  />
+                );
+              })}
+            </g>
+
+            {/* Azure Austria East probe origin */}
+            {probePoint && (
+              <g pointerEvents="none">
+                <circle cx={probePoint[0]} cy={probePoint[1]} r="6.5" fill="#38bdf8" fillOpacity="0.18" />
+                <circle cx={probePoint[0]} cy={probePoint[1]} r="3.2" fill="#38bdf8" stroke="#070a10" strokeWidth="1.2" />
+                <text
+                  x={probePoint[0] + 7}
+                  y={probePoint[1] + 3}
+                  fill="#7dd3fc"
+                  fontSize="7.5"
+                  fontFamily="var(--font-mono)"
+                >
+                  Austria East
+                </text>
+              </g>
+            )}
+
             {/* Monitor pins */}
             {visiblePins.map(({ monitor, x, y }) => {
               const color = pinColor(monitor);
+              const isHighlighted = hoveredMonitorId === monitor.id || hovered?.id === monitor.id;
               return (
                 <g
                   key={monitor.id}
                   style={{ cursor: 'pointer' }}
-                  onMouseEnter={() => setHovered(monitor)}
+                  onMouseEnter={() => {
+                    setHovered(monitor);
+                    onHoverMonitor?.(monitor.id);
+                  }}
+                  onMouseLeave={() => {
+                    setHovered(null);
+                    onHoverMonitor?.(null);
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelect(monitor.id);
@@ -147,14 +249,21 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
                   <circle
                     cx={x}
                     cy={y}
-                    r="5"
+                    r={isHighlighted ? 8 : 5}
                     fill="none"
                     stroke={color}
-                    strokeWidth="1.4"
+                    strokeWidth={isHighlighted ? 2 : 1.4}
                     className="map-pulse-ring"
                     style={{ transformOrigin: `${x}px ${y}px` }}
                   />
-                  <circle cx={x} cy={y} r="4.5" fill={color} stroke="#070a10" strokeWidth="1.5" />
+                  <circle
+                    cx={x}
+                    cy={y}
+                    r={isHighlighted ? 6 : 4.5}
+                    fill={color}
+                    stroke="#070a10"
+                    strokeWidth="1.5"
+                  />
                 </g>
               );
             })}
@@ -165,22 +274,22 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
           <div>
             <h3>Global endpoints</h3>
             <p className="muted" style={{ margin: '0.25rem 0 0', fontSize: '0.84rem' }}>
-              Drag the globe to spin · Click any pin to inspect that endpoint.
+              Probing from Azure Austria East · Drag to spin, click any pin to inspect.
             </p>
           </div>
 
           <div className="globe-readout">
-            {hovered ? (
+            {activeReadout ? (
               <>
-                <div className="fw-600">{hovered.name}</div>
+                <div className="fw-600">{activeReadout.name}</div>
                 <div className="mono muted" style={{ fontSize: '0.78rem' }}>
-                  {[hovered.geoCity, hovered.geoCountry].filter(Boolean).join(', ')} · {hovered.targetIp}
+                  {[activeReadout.geoCity, activeReadout.geoCountry].filter(Boolean).join(', ')} · {activeReadout.targetIp}
                 </div>
                 <div className="mono" style={{ fontSize: '0.78rem', marginTop: '0.2rem' }}>
-                  <span style={{ color: pinColor(hovered) }}>
-                    {!hovered.enabled ? 'PAUSED' : hovered.lastStatus ?? 'PENDING'}
+                  <span style={{ color: pinColor(activeReadout) }}>
+                    {!activeReadout.enabled ? 'PAUSED' : activeReadout.lastStatus ?? 'PENDING'}
                   </span>
-                  {hovered.lastResponseMs != null && ` · ${hovered.lastResponseMs} ms`}
+                  {activeReadout.lastResponseMs != null && ` · ${activeReadout.lastResponseMs} ms`}
                 </div>
               </>
             ) : (
@@ -189,6 +298,41 @@ export function GlobalGlobe({ monitors, onSelect }: GlobalGlobeProps) {
               </div>
             )}
           </div>
+
+          <div className="globe-legend mono">
+            <span><i className="legend-dot" style={{ background: '#38bdf8' }} />Austria East</span>
+            <span><i className="legend-dot" style={{ background: '#22c55e' }} />Up</span>
+            <span><i className="legend-dot" style={{ background: '#ef4444' }} />Down</span>
+            <span><i className="legend-dot" style={{ background: '#8690a2' }} />Paused</span>
+          </div>
+
+          {geoMonitors.length > 0 && (
+            <div
+              className="globe-chips"
+              onMouseEnter={() => setPausedSpin(true)}
+              onMouseLeave={() => {
+                setPausedSpin(false);
+                setHovered(null);
+                onHoverMonitor?.(null);
+              }}
+            >
+              {geoMonitors.map((m) => {
+                const isSelected = hoveredMonitorId === m.id || hovered?.id === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`globe-chip${isSelected ? ' active' : ''}`}
+                    onMouseEnter={() => focusEndpoint(m)}
+                    onClick={() => onSelect(m.id)}
+                  >
+                    <span className="legend-dot" style={{ background: pinColor(m) }} />
+                    {m.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </section>

@@ -70,6 +70,16 @@ public class Incident {
         this.resolvedAt = Instant.now();
     }
 
+    /** Factory for seeding historical resolved incidents. */
+    public static Incident resolved(Long monitorId, Long userId, int failureCount,
+                                    String lastError, Instant openedAt, Instant resolvedAt) {
+        Incident incident = open(monitorId, userId, failureCount, lastError);
+        incident.status     = Status.RESOLVED;
+        incident.openedAt   = openedAt;
+        incident.resolvedAt = resolvedAt;
+        return incident;
+    }
+
     // ── Getters ───────────────────────────────────────────────────────────────
 
     public Long    getId()                 { return id; }
