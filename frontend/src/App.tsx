@@ -9,15 +9,27 @@ import './App.css';
 
 type Tab = 'monitors' | 'incidents';
 
+function parseHash(): { tab: Tab; selectedId: number | null } {
+  const hash = window.location.hash;
+  if (hash === '#incidents') {
+    return { tab: 'incidents', selectedId: null };
+  }
+  const match = /^#monitor=(\d+)$/.exec(hash);
+  if (match) {
+    return { tab: 'monitors', selectedId: Number(match[1]) };
+  }
+  return { tab: 'monitors', selectedId: null };
+}
+
 export function App() {
   const [authenticated, setAuthenticated] = useState<boolean>(() => Boolean(getToken()));
-  const [tab, setTab] = useState<Tab>('monitors');
+  const [tab, setTab] = useState<Tab>(() => parseHash().tab);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [monitors, setMonitors] = useState<Monitor[]>([]);
   const [recentByMonitor, setRecentByMonitor] = useState<Record<number, CheckResult[]>>({});
   const [uptimeByMonitor, setUptimeByMonitor] = useState<Record<number, UptimeResponse>>({});
   const [incidents, setIncidents] = useState<Incident[]>([]);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(() => parseHash().selectedId);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
 
@@ -64,6 +76,34 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [authenticated, loadData]);
 
+  useEffect(() => {
+    function handleHashChange() {
+      const parsed = parseHash();
+      setTab(parsed.tab);
+      setSelectedId(parsed.selectedId);
+    }
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
+
+  function navigate(nextTab: Tab, nextSelectedId: number | null) {
+    const nextHash =
+      nextTab === 'incidents'
+        ? '#incidents'
+        : nextSelectedId != null
+        ? `#monitor=${nextSelectedId}`
+        : '';
+    if (window.location.hash !== nextHash) {
+      if (nextHash) {
+        window.location.hash = nextHash;
+      } else {
+        window.history.pushState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+    setTab(nextTab);
+    setSelectedId(nextSelectedId);
+  }
+
   function handleLogout() {
     clearToken();
     setAuthenticated(false);
@@ -74,6 +114,9 @@ export function App() {
     setIncidents([]);
     setSelectedId(null);
     setLastSyncedAt(null);
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
   }
 
   async function handleManualSync() {
@@ -128,14 +171,14 @@ export function App() {
             <button
               type="button"
               className={`nav-pill ${tab === 'monitors' ? 'active' : ''}`}
-              onClick={() => { setTab('monitors'); setSelectedId(null); }}
+              onClick={() => navigate('monitors', null)}
             >
               Monitors
             </button>
             <button
               type="button"
               className={`nav-pill ${tab === 'incidents' ? 'active' : ''}`}
-              onClick={() => { setTab('incidents'); setSelectedId(null); }}
+              onClick={() => navigate('incidents', null)}
             >
               Incidents
               {openIncidents > 0 && <span className="nav-count">{openIncidents}</span>}
@@ -172,7 +215,7 @@ export function App() {
         {tab === 'monitors' && selectedMonitor ? (
           <MonitorDetail
             monitor={selectedMonitor}
-            onBack={() => setSelectedId(null)}
+            onBack={() => navigate('monitors', null)}
             onRefresh={loadData}
           />
         ) : tab === 'monitors' ? (
@@ -209,12 +252,12 @@ export function App() {
                 monitors={monitors}
                 recentByMonitor={recentByMonitor}
                 uptimeByMonitor={uptimeByMonitor}
-                onSelect={setSelectedId}
+                onSelect={(id) => navigate('monitors', id)}
                 onRefresh={loadData}
               />
 
               {monitors.length > 0 && (
-                <GlobalGlobe monitors={monitors} onSelect={setSelectedId} />
+                <GlobalGlobe monitors={monitors} onSelect={(id) => navigate('monitors', id)} />
               )}
             </div>
           </>
@@ -244,7 +287,11 @@ export function App() {
                   </thead>
                   <tbody>
                     {incidents.map((inc) => (
-                      <tr key={inc.id}>
+                      <tr
+                        key={inc.id}
+                        className="clickable"
+                        onClick={() => navigate('monitors', inc.monitorId)}
+                      >
                         <td className="fw-600">
                           {monitorNameById.get(inc.monitorId) ?? `Monitor #${inc.monitorId}`}
                         </td>

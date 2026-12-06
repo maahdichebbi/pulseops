@@ -367,7 +367,15 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
       <div className="detail-header">
         <div>
           <h2 style={{ margin: 0 }}>{monitor.name}</h2>
-          <span className="mono muted" style={{ fontSize: '0.8rem' }}>{monitor.url}</span>
+          <a
+            href={monitor.url}
+            target="_blank"
+            rel="noreferrer"
+            className="mono muted external-url-link"
+            style={{ fontSize: '0.8rem' }}
+          >
+            {monitor.url} ↗
+          </a>
         </div>
         <span className="mono muted" style={{ fontSize: '0.78rem' }}>
           {monitor.intervalMinutes}m interval · {monitor.timeoutSeconds}s timeout · {monitor.failureThreshold}x threshold
@@ -468,7 +476,7 @@ export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps
             <h3>Check log</h3>
             {results.length === 0 ? (
               <div className="empty-state">
-                Waiting for the first check — the scheduler polls every 10 seconds.
+                Waiting for the first check — results appear here automatically.
               </div>
             ) : (
               <div className="table-wrap">

@@ -180,10 +180,13 @@ export function MonitorDashboard({
     }
   }
 
-  async function handleDelete(id: number) {
-    setBusyId(id);
+  async function handleDelete(m: Monitor) {
+    if (!window.confirm(`Delete monitor "${m.name}"? This also removes its check history and incidents.`)) {
+      return;
+    }
+    setBusyId(m.id);
     try {
-      await monitorsApi.remove(id);
+      await monitorsApi.remove(m.id);
       await onRefresh();
     } finally {
       setBusyId(null);
@@ -359,7 +362,7 @@ export function MonitorDashboard({
           </div>
         ) : (
           <div className="table-wrap">
-            <table>
+            <table className="monitors-table">
               <thead>
                 <tr>
                   <th>State</th>
@@ -393,16 +396,16 @@ export function MonitorDashboard({
                       className="clickable"
                       onClick={() => onSelect(m.id)}
                     >
-                      <td>{statusBadge(m)}</td>
-                      <td>
+                      <td data-label="State">{statusBadge(m)}</td>
+                      <td data-label="Site" className="site-cell">
                         <div className="fw-600">{m.name}</div>
                         <div className="mono muted" style={{ fontSize: '0.76rem' }}>{m.url}</div>
                       </td>
-                      <td className="mono uptime-cell">
+                      <td data-label="Uptime" className="mono uptime-cell">
                         <span className={uptimeClass}>{formatUptime(up24)}</span>
                         <span className="muted"> · 30d {formatUptime(up30)}</span>
                       </td>
-                      <td>
+                      <td data-label="Recent checks">
                         <div className="timeline-strip" title="Last 20 checks (oldest → newest)">
                           {Array.from({ length: emptySlots }).map((_, idx) => (
                             <div key={`e-${idx}`} className="tl-cell tl-empty" />
@@ -416,13 +419,14 @@ export function MonitorDashboard({
                           ))}
                         </div>
                       </td>
-                      <td className="mono">
+                      <td data-label="Latency" className="mono">
                         <div className="latency-cell">
                           <span>{m.lastResponseMs != null ? `${m.lastResponseMs} ms` : '—'}</span>
                           <MiniSparkline checks={history} />
                         </div>
                       </td>
                       <td
+                        data-label="Last checked"
                         className="mono muted last-checked-cell"
                         title={m.lastCheckedAt ? new Date(m.lastCheckedAt).toLocaleString() : undefined}
                       >
@@ -456,7 +460,7 @@ export function MonitorDashboard({
                           type="button"
                           className="btn-danger"
                           disabled={busyId === m.id}
-                          onClick={() => handleDelete(m.id)}
+                          onClick={() => handleDelete(m)}
                         >
                           Delete
                         </button>
