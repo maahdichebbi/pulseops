@@ -1,21 +1,82 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiRequestError, monitorsApi } from '../api/client';
-import type { CheckResult, Monitor } from '../api/types';
+import type { CheckResult, Monitor, UptimeResponse } from '../api/types';
 
 interface MonitorDashboardProps {
   monitors: Monitor[];
   recentByMonitor: Record<number, CheckResult[]>;
+  uptimeByMonitor: Record<number, UptimeResponse>;
   onSelect: (id: number) => void;
   onRefresh: () => Promise<void>;
+}
+
+function formatRelativeTime(iso: string | null): string {
+  if (!iso) return '—';
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+function formatUptime(pct: number | null | undefined): string {
+  if (pct == null) return '—';
+  return `${pct.toFixed(pct === 100 ? 0 : 1)}%`;
+}
+
+function MiniSparkline({ checks }: { checks: CheckResult[] }) {
+  const points = checks
+    .map((c) => c.latencyMs)
+    .filter((ms): ms is number => ms != null);
+  if (points.length < 2) return null;
+
+  const w = 52;
+  const h = 18;
+  const pad = 2;
+  const min = Math.min(...points);
+  const max = Math.max(...points);
+  const range = Math.max(1, max - min);
+
+  const coords = points
+    .map((val, i) => {
+      const x = pad + (i / (points.length - 1)) * (w - pad * 2);
+      const y = h - pad - ((val - min) / range) * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  return (
+    <svg
+      width={w}
+      height={h}
+      viewBox={`0 0 ${w} ${h}`}
+      className="mini-sparkline"
+      aria-hidden="true"
+    >
+      <polyline
+        fill="none"
+        stroke="#34d399"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={coords}
+      />
+    </svg>
+  );
 }
 
 export function MonitorDashboard({
   monitors,
   recentByMonitor,
+  uptimeByMonitor,
   onSelect,
   onRefresh,
 }: MonitorDashboardProps) {
-  const [showCreate, setShowCreate] = useState(false);
+  const [showModal, setShowModal] = useState(false);
+  const [editingMonitor, setEditingMonitor] = useState<Monitor | null>(null);
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [intervalMinutes, setIntervalMinutes] = useState(5);
@@ -45,23 +106,53 @@ export function MonitorDashboard({
     }
   }, [monitors]);
 
-  async function handleCreate(e: FormEvent) {
+  function openCreateModal() {
+    setEditingMonitor(null);
+    setName('');
+    setUrl('');
+    setIntervalMinutes(5);
+    setTimeoutSeconds(10);
+    setFailureThreshold(3);
+    setError(null);
+    setFieldErrors([]);
+    setShowModal(true);
+  }
+
+  function openEditModal(m: Monitor) {
+    setEditingMonitor(m);
+    setName(m.name);
+    setUrl(m.url);
+    setIntervalMinutes(m.intervalMinutes);
+    setTimeoutSeconds(m.timeoutSeconds);
+    setFailureThreshold(m.failureThreshold);
+    setError(null);
+    setFieldErrors([]);
+    setShowModal(true);
+  }
+
+  async function handleSave(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setFieldErrors([]);
     setSubmitting(true);
 
     try {
-      await monitorsApi.create({
+      const payload = {
         name,
         url,
         intervalMinutes,
         timeoutSeconds,
         failureThreshold,
-      });
+      };
+      if (editingMonitor) {
+        await monitorsApi.update(editingMonitor.id, payload);
+      } else {
+        await monitorsApi.create(payload);
+      }
       setName('');
       setUrl('');
-      setShowCreate(false);
+      setEditingMonitor(null);
+      setShowModal(false);
       await onRefresh();
     } catch (err) {
       if (err instanceof ApiRequestError) {
@@ -143,17 +234,19 @@ export function MonitorDashboard({
 
   return (
     <>
-      {showCreate && (
-        <div className="modal-backdrop" onClick={() => setShowCreate(false)}>
+      {showModal && (
+        <div className="modal-backdrop" onClick={() => setShowModal(false)}>
           <div className="modal-card stack" onClick={(e) => e.stopPropagation()}>
             <div className="section-header" style={{ marginBottom: 0 }}>
-              <h2 style={{ margin: 0 }}>Add site to monitor</h2>
-              <button type="button" className="btn-ghost" onClick={() => setShowCreate(false)}>
+              <h2 style={{ margin: 0 }}>
+                {editingMonitor ? 'Edit monitor' : 'Add site to monitor'}
+              </h2>
+              <button type="button" className="btn-ghost" onClick={() => setShowModal(false)}>
                 Close
               </button>
             </div>
 
-            <form onSubmit={handleCreate} className="stack">
+            <form onSubmit={handleSave} className="stack">
               <label className="field">
                 <span>Site name</span>
                 <input
@@ -222,11 +315,15 @@ export function MonitorDashboard({
               )}
 
               <div className="modal-actions">
-                <button type="button" className="btn-ghost" onClick={() => setShowCreate(false)}>
+                <button type="button" className="btn-ghost" onClick={() => setShowModal(false)}>
                   Cancel
                 </button>
                 <button type="submit" className="btn-primary" disabled={submitting}>
-                  {submitting ? 'Saving...' : 'Start monitoring'}
+                  {submitting
+                    ? 'Saving...'
+                    : editingMonitor
+                    ? 'Save changes'
+                    : 'Start monitoring'}
                 </button>
               </div>
             </form>
@@ -249,7 +346,7 @@ export function MonitorDashboard({
             <button
               type="button"
               className="btn-primary"
-              onClick={() => { setError(null); setFieldErrors([]); setShowCreate(true); }}
+              onClick={openCreateModal}
             >
               + Add site
             </button>
@@ -267,9 +364,10 @@ export function MonitorDashboard({
                 <tr>
                   <th>State</th>
                   <th>Site</th>
+                  <th>Uptime</th>
                   <th>Recent checks</th>
                   <th>Latency</th>
-                  <th>Every</th>
+                  <th>Last checked</th>
                   <th style={{ textAlign: 'right' }}>Controls</th>
                 </tr>
               </thead>
@@ -277,6 +375,17 @@ export function MonitorDashboard({
                 {monitors.map((m) => {
                   const history = [...(recentByMonitor[m.id] ?? [])].slice(0, 20).reverse();
                   const emptySlots = Math.max(0, 20 - history.length);
+                  const uptime = uptimeByMonitor[m.id];
+                  const up24 = uptime?.last24Hours?.uptimePercentage;
+                  const up30 = uptime?.last30Days?.uptimePercentage;
+                  const uptimeClass =
+                    up24 == null
+                      ? 'muted'
+                      : up24 >= 99
+                      ? 'uptime-good'
+                      : up24 >= 95
+                      ? 'uptime-warn'
+                      : 'uptime-bad';
 
                   return (
                     <tr
@@ -288,6 +397,10 @@ export function MonitorDashboard({
                       <td>
                         <div className="fw-600">{m.name}</div>
                         <div className="mono muted" style={{ fontSize: '0.76rem' }}>{m.url}</div>
+                      </td>
+                      <td className="mono uptime-cell">
+                        <span className={uptimeClass}>{formatUptime(up24)}</span>
+                        <span className="muted"> · 30d {formatUptime(up30)}</span>
                       </td>
                       <td>
                         <div className="timeline-strip" title="Last 20 checks (oldest → newest)">
@@ -304,9 +417,17 @@ export function MonitorDashboard({
                         </div>
                       </td>
                       <td className="mono">
-                        {m.lastResponseMs != null ? `${m.lastResponseMs} ms` : '—'}
+                        <div className="latency-cell">
+                          <span>{m.lastResponseMs != null ? `${m.lastResponseMs} ms` : '—'}</span>
+                          <MiniSparkline checks={history} />
+                        </div>
                       </td>
-                      <td className="mono muted">{m.intervalMinutes}m</td>
+                      <td
+                        className="mono muted last-checked-cell"
+                        title={m.lastCheckedAt ? new Date(m.lastCheckedAt).toLocaleString() : undefined}
+                      >
+                        {formatRelativeTime(m.lastCheckedAt)}
+                      </td>
                       <td className="actions" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
@@ -314,6 +435,14 @@ export function MonitorDashboard({
                           onClick={() => onSelect(m.id)}
                         >
                           Inspect
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          disabled={busyId === m.id}
+                          onClick={() => openEditModal(m)}
+                        >
+                          Edit
                         </button>
                         <button
                           type="button"

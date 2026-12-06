@@ -10,6 +10,8 @@ spring:
 app:
   scheduling:
     enabled: false
+  demo:
+    enabled: false
   rate-limit:
     login:
       enabled: false

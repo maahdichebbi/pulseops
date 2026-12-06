@@ -97,6 +97,12 @@ export const monitorsApi = {
       body: JSON.stringify(payload),
     }),
 
+  update: (id: number, payload: CreateMonitorPayload) =>
+    apiFetch<Monitor>(`/api/v1/monitors/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
   pause: (id: number) =>
     apiFetch<Monitor>(`/api/v1/monitors/${id}/pause`, { method: 'POST' }),
 

@@ -37,21 +37,26 @@ function LatencySparkline({ results }: { results: CheckResult[] }) {
   const min = Math.min(...values);
   const max = Math.max(...values);
   const avg = Math.round(values.reduce((a, b) => a + b, 0) / values.length);
-  const range = Math.max(max - min, 1);
+  const sorted = [...values].sort((a, b) => a - b);
+  const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+  const yMax = max > p95 * 2 && p95 > min ? Math.ceil(p95 * 1.25) : max;
+  const hasCappedSpikes = max > yMax;
+  const range = Math.max(yMax - min, 1);
 
   const coords = points.map((p, idx) => {
     const x = padX + (idx / (points.length - 1)) * (width - padX * 2);
+    const clamped = Math.min(p.latencyMs, yMax);
     const y =
       height -
       padBottom -
-      ((p.latencyMs - min) / range) * (height - padTop - padBottom);
-    return { x, y, point: p };
+      ((clamped - min) / range) * (height - padTop - padBottom);
+    return { x, y, point: p, capped: p.latencyMs > yMax };
   });
 
   const avgY =
     height -
     padBottom -
-    ((avg - min) / range) * (height - padTop - padBottom);
+    ((Math.min(avg, yMax) - min) / range) * (height - padTop - padBottom);
 
   const linePoints = coords
     .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
@@ -114,6 +119,38 @@ function LatencySparkline({ results }: { results: CheckResult[] }) {
           points={linePoints}
         />
 
+        {/* Highlight capped outlier spikes with a red dot and peak label */}
+        {coords
+          .filter((c) => c.capped)
+          .map((c) => {
+            const isPeak = c.point.latencyMs === max;
+            const anchor = c.x > width - 70 ? 'end' : c.x < 70 ? 'start' : 'middle';
+            return (
+              <g key={`spike-${c.point.id}`}>
+                <circle
+                  cx={c.x}
+                  cy={c.y}
+                  r="3.2"
+                  fill="#ef4444"
+                  stroke="#090b0f"
+                  strokeWidth="1.2"
+                />
+                {isPeak && (
+                  <text
+                    x={c.x}
+                    y={Math.max(8, c.y - 5)}
+                    textAnchor={anchor}
+                    fill="#f87171"
+                    fontSize="8.5"
+                    fontFamily="var(--font-mono)"
+                  >
+                    {c.point.latencyMs} ms
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
         {/* Crosshair + highlighted point on hover */}
         {active && (
           <g>
@@ -157,7 +194,9 @@ function LatencySparkline({ results }: { results: CheckResult[] }) {
 
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }} className="muted mono">
         <span>min {min} ms</span>
-        <span>{points.length} samples</span>
+        <span>
+          {points.length} samples{hasCappedSpikes ? ` · y-axis capped at ${yMax} ms` : ''}
+        </span>
         <span>max {max} ms</span>
       </div>
     </div>

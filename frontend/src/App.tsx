@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { authApi, clearToken, getToken, incidentsApi, monitorsApi } from './api/client';
-import type { CheckResult, Incident, Monitor, UserProfile } from './api/types';
+import type { CheckResult, Incident, Monitor, UptimeResponse, UserProfile } from './api/types';
 import { AuthForm } from './components/AuthForm';
 import { GlobalGlobe } from './components/GlobalGlobe';
 import { MonitorDashboard } from './components/MonitorDashboard';
@@ -15,8 +15,11 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [monitors, setMonitors] = useState<Monitor[]>([]);
   const [recentByMonitor, setRecentByMonitor] = useState<Record<number, CheckResult[]>>({});
+  const [uptimeByMonitor, setUptimeByMonitor] = useState<Record<number, UptimeResponse>>({});
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -29,13 +32,22 @@ export function App() {
       setMonitors(monPage.content);
       setIncidents(incPage.content);
 
-      const historyEntries = await Promise.all(
+      const detailEntries = await Promise.all(
         monPage.content.map(async (m) => {
-          const res = await monitorsApi.results(m.id, 0, 20);
-          return [m.id, res.content] as const;
+          const [res, up] = await Promise.all([
+            monitorsApi.results(m.id, 0, 20),
+            monitorsApi.uptime(m.id),
+          ]);
+          return { id: m.id, results: res.content, uptime: up };
         })
       );
-      setRecentByMonitor(Object.fromEntries(historyEntries));
+      setRecentByMonitor(
+        Object.fromEntries(detailEntries.map((d) => [d.id, d.results]))
+      );
+      setUptimeByMonitor(
+        Object.fromEntries(detailEntries.map((d) => [d.id, d.uptime]))
+      );
+      setLastSyncedAt(new Date());
     } catch {
       if (!getToken()) {
         setAuthenticated(false);
@@ -58,8 +70,19 @@ export function App() {
     setUser(null);
     setMonitors([]);
     setRecentByMonitor({});
+    setUptimeByMonitor({});
     setIncidents([]);
     setSelectedId(null);
+    setLastSyncedAt(null);
+  }
+
+  async function handleManualSync() {
+    setSyncing(true);
+    try {
+      await loadData();
+    } finally {
+      setSyncing(false);
+    }
   }
 
   if (!authenticated) {
@@ -83,14 +106,13 @@ export function App() {
     : null;
 
   const heroState = downCount > 0 ? 'down' : pendingCount > 0 || monitors.length === 0 ? 'degraded' : 'up';
-  const heroCount = downCount > 0 ? downCount : activeMonitors.length;
   const heroTitle =
     monitors.length === 0
       ? 'No sites monitored yet'
       : downCount > 0
-      ? `${downCount === 1 ? 'site' : 'sites'} down`
+      ? `${downCount} ${downCount === 1 ? 'site' : 'sites'} down`
       : pendingCount > 0 && upCount === 0
-      ? `${pendingCount === 1 ? 'site' : 'sites'} awaiting first check`
+      ? `${pendingCount} ${pendingCount === 1 ? 'site' : 'sites'} awaiting first check`
       : 'All active sites operational';
 
   return (
@@ -122,6 +144,23 @@ export function App() {
         </div>
 
         <div className="topbar-right">
+          {user?.email === 'demo@pulseops.dev' && (
+            <span className="demo-pill" title="Shared live demo sandbox">
+              DEMO
+            </span>
+          )}
+          <button
+            type="button"
+            className="btn-ghost sync-btn"
+            disabled={syncing}
+            onClick={handleManualSync}
+            title={lastSyncedAt ? `Last synced at ${lastSyncedAt.toLocaleTimeString()}` : 'Sync now'}
+          >
+            <span className={`sync-icon ${syncing ? 'spinning' : ''}`} aria-hidden="true">
+              ↻
+            </span>
+            {syncing ? 'Syncing' : 'Sync'}
+          </button>
           {user && <span className="user-pill">{user.email}</span>}
           <button type="button" className="btn-ghost" onClick={handleLogout}>
             Sign out
@@ -141,11 +180,11 @@ export function App() {
             <section className={`status-hero status-hero-${heroState}`}>
               <div>
                 <div className="hero-main">
-                  <span className={`hero-count hero-count-${heroState}`}>{heroCount}</span>
+                  <span className={`dot dot-${heroState} hero-dot`} />
                   <span className="hero-label">{heroTitle}</span>
                 </div>
                 <div className="hero-sub">
-                  Polling every 10s · Dashboard syncs every 15s
+                  Dashboard syncs every 15s · Per-monitor check intervals
                 </div>
               </div>
 
@@ -165,16 +204,19 @@ export function App() {
               </div>
             </section>
 
-            <MonitorDashboard
-              monitors={monitors}
-              recentByMonitor={recentByMonitor}
-              onSelect={setSelectedId}
-              onRefresh={loadData}
-            />
+            <div className={monitors.length > 0 ? 'dashboard-grid' : undefined}>
+              <MonitorDashboard
+                monitors={monitors}
+                recentByMonitor={recentByMonitor}
+                uptimeByMonitor={uptimeByMonitor}
+                onSelect={setSelectedId}
+                onRefresh={loadData}
+              />
 
-            {monitors.length > 0 && (
-              <GlobalGlobe monitors={monitors} onSelect={setSelectedId} />
-            )}
+              {monitors.length > 0 && (
+                <GlobalGlobe monitors={monitors} onSelect={setSelectedId} />
+              )}
+            </div>
           </>
         ) : (
           <section className="card">
@@ -229,6 +271,21 @@ export function App() {
           </section>
         )}
       </main>
+
+      <footer className="app-footer mono muted">
+        <span>Built by maahdichebbi</span>
+        <span>·</span>
+        <a
+          href="https://github.com/maahdichebbi/pulseops"
+          target="_blank"
+          rel="noreferrer"
+          className="footer-link"
+        >
+          GitHub
+        </a>
+        <span>·</span>
+        <span>v1.0.0</span>
+      </footer>
     </div>
   );
 }
