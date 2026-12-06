@@ -47,11 +47,25 @@ services:
     image: m55609414/pulseops-web:latest
     container_name: pulseops-web
     restart: unless-stopped
-    ports:
-      - "80:80"
     depends_on:
       api:
         condition: service_healthy
 
+  caddy:
+    image: caddy:alpine
+    container_name: pulseops-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    command: caddy reverse-proxy --from pulseops.austriaeast.cloudapp.azure.com --to web:80
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+
 volumes:
   postgres_data:
+  caddy_data:
+  caddy_config:
