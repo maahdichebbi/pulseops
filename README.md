@@ -7,15 +7,34 @@ Click **"Explore live demo account"** on the sign-in screen to inspect a pre-see
 
 ---
 
+## Architecture
+
+### System & Deployment
+
+![System Architecture](docs/images/system-architecture.png)
+
+- **Edge & TLS:** Caddy terminates automatic HTTPS (`:443`) for `pulseops.austriaeast.cloudapp.azure.com` and forwards traffic to Nginx.
+- **Web Tier:** Nginx serves the compiled React 19 + TypeScript SPA and reverse-proxies `/api/*` requests to the Spring Boot API.
+- **API & Worker Tier:** Spring Boot 4.1.2 (Java 21) handles JWT auth, rate limiting, monitor CRUD, GeoIP resolution (`ip-api.com`), and scheduled HTTP checks backed by PostgreSQL 16 + Flyway.
+- **CI/CD:** GitHub Actions runs `./mvnw verify` and frontend lint/build on every push, publishes multi-stage Docker images to Docker Hub, and deploys via SSH to the Azure VM.
+
+### Check Execution Pipeline
+
+![Check Execution Pipeline](docs/images/check-pipeline.png)
+
+1. **Claim (`FOR UPDATE SKIP LOCKED`):** Scheduler polls due monitors without double-executing across concurrent workers.
+2. **SSRF Guard:** Validates resolved IPs to block loopback, private, link-local, multicast, and IPv4-mapped IPv6 (`::ffff:`) addresses.
+3. **HTTP Check:** Executes the request, records status code + latency, and persists the result to PostgreSQL.
+4. **Incident State Machine:** Opens or resolves incidents based on each monitor's consecutive failure threshold and dispatches alert notifications (with 3x retry + `notification_log`).
+
+---
+
 ## Features & Engineering Highlights
 
 - **Uptime & Latency Monitoring:** Configurable check intervals, timeouts, and failure thresholds per endpoint, with 20-check inline heartbeat strips and p95-capped latency sparklines.
-- **3D Global Probe Map:** Interactive orthographic Earth (`d3-geo` + `world-atlas`) plotting resolved server coordinates via `GeoIpService`, plus a Natural Earth server map on the detail view.
-- **Incident State Machine & Email Alerts:** Opens incidents after consecutive failures, resolves them on recovery, and dispatches SMTP notifications with 3x retry and delivery logging (`notification_log`).
-- **SSRF Protection:** Blocks loopback, private, link-local, multicast, and IPv4-mapped IPv6 (`::ffff:`) targets before executing outbound checks.
-- **Concurrency-Safe Scheduler:** Uses PostgreSQL `FOR UPDATE SKIP LOCKED` polling so check workers never double-execute across instances, plus automatic 30-day check result retention.
+- **3D Global Probe Map:** Interactive orthographic Earth (`d3-geo` + `world-atlas`) plotting resolved server coordinates, plus a Natural Earth server map on the detail view.
 - **Security & Auth:** Stateless HS256 JWT authentication, BCrypt password hashing, and per-IP sliding-window login rate limiting (`429 Too Many Requests`).
-- **Automated CI/CD & HTTPS:** GitHub Actions runs backend tests (`./mvnw verify`) and frontend lint/build, pushes multi-stage Docker images to Docker Hub, and deploys to an Azure VM behind Caddy automatic HTTPS.
+- **Data Retention:** Automated purge job keeps check history bounded (30-day retention).
 
 ---
 
