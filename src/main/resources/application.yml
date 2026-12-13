@@ -1,3 +1,14 @@
+server:
+  # Behind Caddy -> Nginx, getRemoteAddr() is always the Nginx container, so every
+  # client would share one login rate-limit bucket. "native" enables Tomcat's
+  # RemoteIpValve: it reads X-Forwarded-For right-to-left, skips peers in
+  # server.tomcat.remoteip.internal-proxies (private/loopback ranges by default),
+  # and makes getRemoteAddr() return the first untrusted hop = the real client.
+  # Headers from a non-internal peer are ignored, so clients cannot spoof their IP.
+  # ("framework" would trust X-Forwarded-For from anyone — do not use it here.)
+  # Relies on Caddy (>= 2.5) overwriting any client-supplied X-Forwarded-For.
+  forward-headers-strategy: native
+
 spring:
   application:
     name: pulseops

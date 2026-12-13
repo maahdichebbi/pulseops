@@ -4,6 +4,7 @@ import com.pulseops.user.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers;
@@ -18,6 +19,12 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -47,6 +54,14 @@ class LoginRateLimitIntegrationTest {
 
     @Autowired WebApplicationContext context;
     @Autowired UserRepository        userRepository;
+
+    @Value("${local.server.port}")
+    int port;
+
+    /** Docker-network address of the Caddy container, as Nginx appends it to X-Forwarded-For. */
+    private static final String CADDY_IP = "172.18.0.5";
+
+    private final HttpClient http = HttpClient.newHttpClient();
 
     MockMvc mockMvc;
 
@@ -119,5 +134,49 @@ class LoginRateLimitIntegrationTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.message").value("Invalid parameter value for 'id'"));
+    }
+
+    // ── Real-client IP behind the Caddy -> Nginx proxy chain ─────────────────
+    //
+    // These tests use real HTTP (not MockMvc) because MockMvc bypasses Tomcat,
+    // and the client-IP resolution happens in Tomcat's RemoteIpValve
+    // (server.forward-headers-strategy=native). The test client connects from
+    // 127.0.0.1, which the valve treats as an internal proxy, i.e. it plays Nginx.
+
+    @Test
+    void behindProxy_eachClientHasItsOwnBucket() throws Exception {
+        String clientA = "203.0.113.10, " + CADDY_IP;
+        String clientB = "203.0.113.20, " + CADDY_IP;
+
+        for (int i = 0; i < 5; i++) {
+            assertThat(loginViaProxy(clientA)).isEqualTo(401);
+        }
+        assertThat(loginViaProxy(clientA)).isEqualTo(429);
+
+        // Before the fix every client shared the proxy's bucket, so B was locked out too.
+        assertThat(loginViaProxy(clientB)).isEqualTo(401);
+    }
+
+    @Test
+    void behindProxy_forgedLeftmostForwardedFor_doesNotEscapeTheBucket() throws Exception {
+        // The attacker controls only the leftmost entries; the entry appended by the
+        // trusted proxy (203.0.113.30) is the real client. The valve reads right-to-left,
+        // so rotating the forged prefix must not yield a fresh bucket.
+        for (int i = 0; i < 5; i++) {
+            String forged = "198.51.100." + i + ", 203.0.113.30, " + CADDY_IP;
+            assertThat(loginViaProxy(forged)).isEqualTo(401);
+        }
+        assertThat(loginViaProxy("198.51.100.99, 203.0.113.30, " + CADDY_IP)).isEqualTo(429);
+    }
+
+    private int loginViaProxy(String xForwardedFor) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/api/v1/auth/login"))
+                .header("Content-Type", "application/json")
+                .header("X-Forwarded-For", xForwardedFor)
+                .POST(HttpRequest.BodyPublishers.ofString(
+                        "{\"email\":\"nobody@example.com\",\"password\":\"WrongPassword1!\"}"))
+                .build();
+        return http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
     }
 }
