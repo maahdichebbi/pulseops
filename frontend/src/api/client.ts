@@ -14,6 +14,9 @@ import type {
 
 const TOKEN_KEY = 'pulseops_token';
 
+/** Dispatched on window when an authenticated request gets 401 (expired or invalid token). */
+export const SESSION_EXPIRED_EVENT = 'pulseops:session-expired';
+
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }
@@ -54,12 +57,22 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  // A proxy in front of a dead API (Vite, Nginx) answers 502/504 with an HTML page,
+  // so the body is not always JSON: parse defensively instead of throwing SyntaxError.
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
 
   if (!res.ok) {
     const errBody = data as ApiErrorBody | null;
     if (res.status === 401 && token) {
       clearToken();
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
     }
     throw new ApiRequestError(
       res.status,

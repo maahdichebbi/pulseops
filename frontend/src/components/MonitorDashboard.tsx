@@ -1,6 +1,33 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ApiRequestError, monitorsApi } from '../api/client';
+import { useEffect, useRef, useState } from 'react';
 import type { CheckResult, Monitor, UptimeResponse } from '../api/types';
+import {
+  ArrowUpDown,
+  ChevronRight,
+  Ellipsis,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  Radar,
+  RefreshCw,
+  Search,
+  SearchX,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import { CheckTip } from './CheckTip';
+import {
+  checkNowWithFeedback,
+  deleteMonitorWithFeedback,
+  toggleMonitorWithFeedback,
+} from './feedback-actions';
+import { MonitorFormModal } from './MonitorFormModal';
+import { StatusBadge } from './StatusBadge';
+import { EmptyState } from './EmptyState';
+import { SelectMenu, type SelectOption } from './SelectMenu';
+import { Tooltip } from './Tooltip';
+import { useFeedback } from './feedback-context';
 
 interface MonitorDashboardProps {
   monitors: Monitor[];
@@ -10,6 +37,29 @@ interface MonitorDashboardProps {
   onHoverMonitor?: (id: number | null) => void;
   onSelect: (id: number) => void;
   onRefresh: () => Promise<void>;
+}
+
+type SortKey = 'status' | 'name' | 'uptime' | 'latency';
+
+const SORT_STORAGE_KEY = 'pulseops_monitor_sort';
+const SORT_OPTIONS: SelectOption<SortKey>[] = [
+  { value: 'status', label: 'Status', hint: 'Down first' },
+  { value: 'name', label: 'Name', hint: 'A to Z' },
+  { value: 'uptime', label: 'Uptime', hint: 'Lowest first' },
+  { value: 'latency', label: 'Latency', hint: 'Slowest first' },
+];
+
+function loadSortKey(): SortKey {
+  const saved = window.localStorage.getItem(SORT_STORAGE_KEY);
+  return SORT_OPTIONS.some((o) => o.value === saved) ? (saved as SortKey) : 'status';
+}
+
+/** Lower = needs attention sooner. */
+function statusRank(m: Monitor): number {
+  if (!m.enabled) return 3;
+  if (m.lastStatus === 'DOWN') return 0;
+  if (m.lastStatus == null) return 1;
+  return 2;
 }
 
 function formatCountdown(m: Monitor, nowMs: number): string {
@@ -92,20 +142,13 @@ export function MonitorDashboard({
   onSelect,
   onRefresh,
 }: MonitorDashboardProps) {
+  const { toast, confirm } = useFeedback();
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [showModal, setShowModal] = useState(false);
-  const [editingMonitor, setEditingMonitor] = useState<Monitor | null>(null);
-  const [name, setName] = useState('');
-  const [url, setUrl] = useState('');
-  const [intervalMinutes, setIntervalMinutes] = useState(5);
-  const [timeoutSeconds, setTimeoutSeconds] = useState(10);
-  const [failureThreshold, setFailureThreshold] = useState(3);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<string[]>([]);
+  const [sortKey, setSortKey] = useState<SortKey>(loadSortKey);
+  /** null = closed, 'new' = add form, a monitor = edit form. */
+  const [formTarget, setFormTarget] = useState<Monitor | 'new' | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -168,106 +211,37 @@ export function MonitorDashboard({
   }, [monitors]);
 
   function openCreateModal() {
-    setEditingMonitor(null);
-    setName('');
-    setUrl('');
-    setIntervalMinutes(5);
-    setTimeoutSeconds(10);
-    setFailureThreshold(3);
-    setError(null);
-    setFieldErrors([]);
-    setShowModal(true);
+    setFormTarget('new');
   }
 
   function openEditModal(m: Monitor) {
-    setEditingMonitor(m);
-    setName(m.name);
-    setUrl(m.url);
-    setIntervalMinutes(m.intervalMinutes);
-    setTimeoutSeconds(m.timeoutSeconds);
-    setFailureThreshold(m.failureThreshold);
-    setError(null);
-    setFieldErrors([]);
-    setShowModal(true);
-  }
-
-  async function handleSave(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setFieldErrors([]);
-    setSubmitting(true);
-
-    try {
-      const payload = {
-        name,
-        url,
-        intervalMinutes,
-        timeoutSeconds,
-        failureThreshold,
-      };
-      if (editingMonitor) {
-        await monitorsApi.update(editingMonitor.id, payload);
-      } else {
-        await monitorsApi.create(payload);
-      }
-      setName('');
-      setUrl('');
-      setEditingMonitor(null);
-      setShowModal(false);
-      await onRefresh();
-    } catch (err) {
-      if (err instanceof ApiRequestError) {
-        setError(err.message);
-        setFieldErrors(err.fieldErrors.map((f) => `${f.field}: ${f.message}`));
-      } else {
-        setError('Could not reach the PulseOps API to save this monitor.');
-      }
-    } finally {
-      setSubmitting(false);
-    }
+    setFormTarget(m);
   }
 
   async function handleCheckNow(m: Monitor) {
-    setActionError(null);
     setBusyId(m.id);
     try {
-      await monitorsApi.checkNow(m.id);
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof ApiRequestError ? err.message : 'Check failed.');
+      if (await checkNowWithFeedback(m, toast)) {
+        await onRefresh();
+      }
     } finally {
       setBusyId(null);
     }
   }
 
   async function handleToggle(m: Monitor) {
-    setActionError(null);
     setBusyId(m.id);
     try {
-      if (m.enabled) {
-        await monitorsApi.pause(m.id);
-      } else {
-        await monitorsApi.resume(m.id);
-      }
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof ApiRequestError ? err.message : 'Could not update monitor state.');
+      if (await toggleMonitorWithFeedback(m, toast)) await onRefresh();
     } finally {
       setBusyId(null);
     }
   }
 
   async function handleDelete(m: Monitor) {
-    if (!window.confirm(`Delete monitor "${m.name}"? This also removes its check history and incidents.`)) {
-      return;
-    }
-    setActionError(null);
     setBusyId(m.id);
     try {
-      await monitorsApi.remove(m.id);
-      await onRefresh();
-    } catch (err) {
-      setActionError(err instanceof ApiRequestError ? err.message : 'Could not delete monitor.');
+      if (await deleteMonitorWithFeedback(m, { toast, confirm })) await onRefresh();
     } finally {
       setBusyId(null);
     }
@@ -280,39 +254,6 @@ export function MonitorDashboard({
     } finally {
       setRefreshing(false);
     }
-  }
-
-  function statusBadge(m: Monitor) {
-    if (!m.enabled) {
-      return (
-        <span className="badge badge-paused">
-          <span className="dot dot-paused" />
-          PAUSED
-        </span>
-      );
-    }
-    if (m.lastStatus === 'UP') {
-      return (
-        <span className="badge badge-up">
-          <span className="dot dot-up" />
-          UP
-        </span>
-      );
-    }
-    if (m.lastStatus === 'DOWN') {
-      return (
-        <span className={`badge badge-down ${flippedDownIds[m.id] ? 'badge-flip-down' : ''}`}>
-          <span className="dot dot-down" />
-          DOWN
-        </span>
-      );
-    }
-    return (
-      <span className="badge badge-degraded">
-        <span className="dot dot-degraded" />
-        PENDING
-      </span>
-    );
   }
 
   const upCount = monitors.filter((m) => m.enabled && m.lastStatus === 'UP').length;
@@ -330,103 +271,36 @@ export function MonitorDashboard({
     return true;
   });
 
+  const byName = (a: Monitor, b: Monitor) => a.name.localeCompare(b.name);
+  const uptimeOf = (m: Monitor) => uptimeByMonitor[m.id]?.last24Hours?.uptimePercentage;
+  const sortedMonitors = [...filteredMonitors].sort((a, b) => {
+    switch (sortKey) {
+      case 'status':
+        return statusRank(a) - statusRank(b) || byName(a, b);
+      case 'uptime':
+        // Lowest uptime first; monitors with no data yet go last.
+        return (uptimeOf(a) ?? 101) - (uptimeOf(b) ?? 101) || byName(a, b);
+      case 'latency':
+        // Slowest first; never-checked go last.
+        return (b.lastResponseMs ?? -1) - (a.lastResponseMs ?? -1) || byName(a, b);
+      default:
+        return byName(a, b);
+    }
+  });
+
+  function handleSortChange(next: SortKey) {
+    setSortKey(next);
+    window.localStorage.setItem(SORT_STORAGE_KEY, next);
+  }
+
   return (
     <>
-      {showModal && (
-        <div className="modal-backdrop" onClick={() => setShowModal(false)}>
-          <div className="modal-card stack" onClick={(e) => e.stopPropagation()}>
-            <div className="section-header" style={{ marginBottom: 0 }}>
-              <h2 style={{ margin: 0 }}>
-                {editingMonitor ? 'Edit monitor' : 'Add site to monitor'}
-              </h2>
-              <button type="button" className="btn-ghost" onClick={() => setShowModal(false)}>
-                Close
-              </button>
-            </div>
-
-            <form onSubmit={handleSave} className="stack">
-              <label className="field">
-                <span>Site name</span>
-                <input
-                  type="text"
-                  required
-                  maxLength={100}
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="GitHub API"
-                />
-              </label>
-
-              <label className="field">
-                <span>HTTPS or HTTP URL</span>
-                <input
-                  type="url"
-                  required
-                  value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://api.github.com"
-                />
-              </label>
-
-              <div className="form-row-3">
-                <label className="field">
-                  <span>Interval (min)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
-                    value={intervalMinutes}
-                    onChange={(e) => setIntervalMinutes(Number(e.target.value))}
-                  />
-                </label>
-
-                <label className="field">
-                  <span>Timeout (sec)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={30}
-                    value={timeoutSeconds}
-                    onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
-                  />
-                </label>
-
-                <label className="field">
-                  <span>Failure threshold</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={failureThreshold}
-                    onChange={(e) => setFailureThreshold(Number(e.target.value))}
-                  />
-                </label>
-              </div>
-
-              {error && (
-                <div className="alert-error">
-                  <div>{error}</div>
-                  {fieldErrors.map((fe) => (
-                    <div key={fe} className="field-err mono">{fe}</div>
-                  ))}
-                </div>
-              )}
-
-              <div className="modal-actions">
-                <button type="button" className="btn-ghost" onClick={() => setShowModal(false)}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn-primary" disabled={submitting}>
-                  {submitting
-                    ? 'Saving...'
-                    : editingMonitor
-                    ? 'Save changes'
-                    : 'Start monitoring'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {formTarget && (
+        <MonitorFormModal
+          monitor={formTarget === 'new' ? null : formTarget}
+          onClose={() => setFormTarget(null)}
+          onSaved={onRefresh}
+        />
       )}
 
       <section className="card monitors-card">
@@ -439,6 +313,7 @@ export function MonitorDashboard({
               disabled={refreshing}
               onClick={handleRefreshClick}
             >
+              <RefreshCw size={14} className={refreshing ? 'spinning' : undefined} aria-hidden="true" />
               {refreshing ? 'Syncing...' : 'Refresh'}
             </button>
             <button
@@ -446,16 +321,11 @@ export function MonitorDashboard({
               className="btn-primary"
               onClick={openCreateModal}
             >
-              + Add site
+              <Plus size={15} aria-hidden="true" />
+              Add site
             </button>
           </div>
         </div>
-
-        {actionError && (
-          <div className="alert-error" style={{ marginBottom: '0.85rem' }}>
-            {actionError}
-          </div>
-        )}
 
         {monitors.length > 0 && (
           <div className="filter-bar">
@@ -463,60 +333,106 @@ export function MonitorDashboard({
               <button
                 type="button"
                 className={`filter-pill${statusFilter === 'ALL' ? ' active' : ''}`}
+                aria-pressed={statusFilter === 'ALL'}
                 onClick={() => setStatusFilter('ALL')}
               >
-                All <span className="mono">{monitors.length}</span>
+                All <span className="filter-count mono">{monitors.length}</span>
               </button>
               <button
                 type="button"
                 className={`filter-pill${statusFilter === 'UP' ? ' active' : ''}`}
+                aria-pressed={statusFilter === 'UP'}
                 onClick={() => setStatusFilter('UP')}
               >
-                Up <span className="mono">{upCount}</span>
+                <span className="dot dot-up" aria-hidden="true" />
+                Up <span className="filter-count mono">{upCount}</span>
               </button>
               <button
                 type="button"
                 className={`filter-pill${statusFilter === 'DOWN' ? ' active' : ''}`}
+                aria-pressed={statusFilter === 'DOWN'}
                 onClick={() => setStatusFilter('DOWN')}
               >
-                Down <span className="mono">{downCount}</span>
+                <span className="dot dot-down" aria-hidden="true" />
+                Down <span className="filter-count mono">{downCount}</span>
               </button>
               <button
                 type="button"
                 className={`filter-pill${statusFilter === 'PAUSED' ? ' active' : ''}`}
+                aria-pressed={statusFilter === 'PAUSED'}
                 onClick={() => setStatusFilter('PAUSED')}
               >
-                Paused <span className="mono">{pausedCount}</span>
+                <span className="dot dot-paused" aria-hidden="true" />
+                Paused <span className="filter-count mono">{pausedCount}</span>
               </button>
             </div>
 
-            <input
-              type="search"
-              className="search-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search sites..."
-              aria-label="Search monitors"
-            />
+            <div className="filter-bar-right">
+              <SelectMenu
+                value={sortKey}
+                options={SORT_OPTIONS}
+                onChange={handleSortChange}
+                prefix="Sort"
+                icon={<ArrowUpDown size={14} aria-hidden="true" />}
+                ariaLabel="Sort monitors"
+              />
+              <div className="search-field">
+                <Search size={14} className="search-field-icon" aria-hidden="true" />
+                <input
+                  type="text"
+                  className="search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setSearchQuery('');
+                  }}
+                  placeholder="Search sites"
+                  aria-label="Search monitors"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="search-clear"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
         {monitors.length === 0 ? (
-          <div className="empty-state">
-            Nothing to show yet — add your first site to start monitoring.
-          </div>
+          <EmptyState
+            icon={Radar}
+            title="No sites monitored yet"
+            action={
+              <button type="button" className="btn-primary" onClick={openCreateModal}>
+                <Plus size={15} aria-hidden="true" />
+                Add your first site
+              </button>
+            }
+          >
+            Add a URL and PulseOps will check it on a schedule and email you when it goes down.
+          </EmptyState>
         ) : filteredMonitors.length === 0 ? (
-          <div className="empty-state">
-            No monitors match your filter.{' '}
-            <button
-              type="button"
-              className="btn-ghost"
-              style={{ marginLeft: '0.5rem' }}
-              onClick={() => { setStatusFilter('ALL'); setSearchQuery(''); }}
-            >
-              Clear filters
-            </button>
-          </div>
+          <EmptyState
+            icon={SearchX}
+            title="No monitors match"
+            action={
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => { setStatusFilter('ALL'); setSearchQuery(''); }}
+              >
+                Clear filters
+              </button>
+            }
+          >
+            Try another status or search term.
+          </EmptyState>
         ) : (
           <div className="table-wrap monitors-table-wrap">
             <table className="monitors-table">
@@ -532,7 +448,7 @@ export function MonitorDashboard({
                 </tr>
               </thead>
               <tbody>
-                {filteredMonitors.map((m) => {
+                {sortedMonitors.map((m) => {
                   const history = [...(recentByMonitor[m.id] ?? [])].slice(0, 20).reverse();
                   const emptySlots = Math.max(0, 20 - history.length);
                   const uptime = uptimeByMonitor[m.id];
@@ -542,10 +458,10 @@ export function MonitorDashboard({
                     up24 == null
                       ? 'muted'
                       : up24 >= 99
-                      ? 'uptime-good'
-                      : up24 >= 95
-                      ? 'uptime-warn'
-                      : 'uptime-bad';
+                        ? 'uptime-good'
+                        : up24 >= 95
+                          ? 'uptime-warn'
+                          : 'uptime-bad';
 
                   const ageHours = Math.max(
                     1,
@@ -569,27 +485,30 @@ export function MonitorDashboard({
                       onMouseLeave={() => onHoverMonitor?.(null)}
                       onClick={() => onSelect(m.id)}
                     >
-                      <td data-label="State">{statusBadge(m)}</td>
+                      <td data-label="State">
+                        <StatusBadge monitor={m} flash={!!flippedDownIds[m.id]} />
+                      </td>
                       <td data-label="Site" className="site-cell">
                         <div className="fw-600">{m.name}</div>
                         <div className="mono muted" style={{ fontSize: '0.76rem' }}>{m.url}</div>
                       </td>
-                      <td data-label="Uptime (24h)" className="mono uptime-cell" title={uptimeHistoryTitle}>
-                        <span className={uptimeClass}>{formatUptime(up24)}</span>
-                      </td>
+                      <Tooltip content={uptimeHistoryTitle}>
+                        <td data-label="Uptime (24h)" className="mono uptime-cell">
+                          <span className={uptimeClass}>{formatUptime(up24)}</span>
+                        </td>
+                      </Tooltip>
                       <td data-label="Recent checks">
-                        <div className="timeline-strip" title="Last 20 checks (oldest → newest)">
+                        <div className="timeline-strip" aria-label="Last 20 checks, oldest to newest">
                           {Array.from({ length: emptySlots }).map((_, idx) => (
                             <div key={`e-${idx}`} className="tl-cell tl-empty" />
                           ))}
                           {history.map((r) => (
-                            <div
-                              key={r.id}
-                              className={`tl-cell ${r.success ? 'tl-up' : 'tl-down'}${
-                                r.id === pulsingId ? ' tl-new-pulse' : ''
-                              }`}
-                              title={`${r.success ? 'UP' : 'DOWN'} · HTTP ${r.statusCode ?? '—'} · ${r.latencyMs ?? 0} ms · ${new Date(r.checkedAt).toLocaleTimeString()}`}
-                            />
+                            <Tooltip key={r.id} content={<CheckTip check={r} />}>
+                              <div
+                                className={`tl-cell ${r.success ? 'tl-up' : 'tl-down'}${r.id === pulsingId ? ' tl-new-pulse' : ''
+                                  }`}
+                              />
+                            </Tooltip>
                           ))}
                         </div>
                       </td>
@@ -599,17 +518,17 @@ export function MonitorDashboard({
                           <MiniSparkline checks={history} />
                         </div>
                       </td>
-                      <td
-                        data-label="Last checked"
-                        className="mono muted last-checked-cell"
-                        title={
+                      <Tooltip
+                        content={
                           m.lastCheckedAt
                             ? `${new Date(m.lastCheckedAt).toLocaleString()} · ${formatCountdown(m, nowMs)}`
                             : formatCountdown(m, nowMs)
                         }
                       >
-                        {formatRelativeTime(m.lastCheckedAt)}
-                      </td>
+                        <td data-label="Last checked" className="mono muted last-checked-cell">
+                          {formatRelativeTime(m.lastCheckedAt)}
+                        </td>
+                      </Tooltip>
                       <td className="actions" onClick={(e) => e.stopPropagation()}>
                         <div className="actions-inner">
                           <button
@@ -618,6 +537,7 @@ export function MonitorDashboard({
                             onClick={() => onSelect(m.id)}
                           >
                             Inspect
+                            <ChevronRight size={14} aria-hidden="true" />
                           </button>
                           <div className="row-menu-wrap">
                             <button
@@ -628,7 +548,7 @@ export function MonitorDashboard({
                               disabled={busyId === m.id}
                               onClick={() => setOpenMenuId(openMenuId === m.id ? null : m.id)}
                             >
-                              ⋯
+                              <Ellipsis size={16} aria-hidden="true" />
                             </button>
                             {openMenuId === m.id && (
                               <div className="row-menu" role="menu">
@@ -638,6 +558,7 @@ export function MonitorDashboard({
                                   className="row-menu-item"
                                   onClick={() => { setOpenMenuId(null); void handleCheckNow(m); }}
                                 >
+                                  <Zap size={14} aria-hidden="true" />
                                   Check now
                                 </button>
                                 <button
@@ -646,6 +567,7 @@ export function MonitorDashboard({
                                   className="row-menu-item"
                                   onClick={() => { setOpenMenuId(null); openEditModal(m); }}
                                 >
+                                  <Pencil size={14} aria-hidden="true" />
                                   Edit
                                 </button>
                                 <button
@@ -654,6 +576,7 @@ export function MonitorDashboard({
                                   className="row-menu-item"
                                   onClick={() => { setOpenMenuId(null); void handleToggle(m); }}
                                 >
+                                  {m.enabled ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
                                   {m.enabled ? 'Pause' : 'Resume'}
                                 </button>
                                 <button
@@ -662,6 +585,7 @@ export function MonitorDashboard({
                                   className="row-menu-item row-menu-danger"
                                   onClick={() => { setOpenMenuId(null); void handleDelete(m); }}
                                 >
+                                  <Trash2 size={14} aria-hidden="true" />
                                   Delete
                                 </button>
                               </div>

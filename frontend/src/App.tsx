@@ -1,22 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { authApi, clearToken, getToken, incidentsApi, monitorsApi } from './api/client';
+import { Activity, LogOut, RefreshCw, TriangleAlert } from 'lucide-react';
+import { SESSION_EXPIRED_EVENT, authApi, clearToken, getToken, incidentsApi, monitorsApi } from './api/client';
 import type { CheckResult, Incident, Monitor, UptimeResponse, UserProfile } from './api/types';
 import { AuthForm } from './components/AuthForm';
+import { ConnectionBanner } from './components/ConnectionBanner';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlobalGlobe } from './components/GlobalGlobe';
+import { IncidentsView } from './components/IncidentsView';
 import { MonitorDashboard } from './components/MonitorDashboard';
 import { MonitorDetail } from './components/MonitorDetail';
+import { Tooltip } from './components/Tooltip';
+import { setFavicon } from './utils/favicon';
+import { prefersReducedMotion, usePrefersReducedMotion } from './utils/motion';
 import './App.css';
 
 type Tab = 'monitors' | 'incidents';
 
-function formatFriendlyDate(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-}
+/** How many recent incidents the dashboard loads. */
+const INCIDENT_PAGE_SIZE = 30;
+
+/**
+ * Polling cadence. A hidden tab keeps polling, more slowly, because the tab title and
+ * favicon are how a background tab tells you a site went down.
+ */
+const POLL_VISIBLE_MS = 15_000;
+const POLL_HIDDEN_MS = 60_000;
 
 function parseHash(): { tab: Tab; selectedId: number | null } {
   const hash = window.location.hash;
@@ -33,10 +41,15 @@ function parseHash(): { tab: Tab; selectedId: number | null } {
 function useCountUp(target: number, durationMs = 420): number {
   const [value, setValue] = useState(target);
   const prevRef = useRef(0);
+  const reducedMotion = usePrefersReducedMotion();
 
   useEffect(() => {
     const start = prevRef.current;
     if (start === target) return;
+    if (reducedMotion) {
+      prevRef.current = target;
+      return;
+    }
     const startTime = performance.now();
     let rafId = 0;
 
@@ -53,9 +66,9 @@ function useCountUp(target: number, durationMs = 420): number {
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [target, durationMs]);
+  }, [target, durationMs, reducedMotion]);
 
-  return value;
+  return reducedMotion ? target : value;
 }
 
 export function App() {
@@ -71,13 +84,16 @@ export function App() {
   const [initialLoading, setInitialLoading] = useState<boolean>(() => Boolean(getToken()));
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [connectionLost, setConnectionLost] = useState(false);
+  /** Shown on the sign-in screen, e.g. after the session expired. */
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
     try {
       const [me, monPage, incPage] = await Promise.all([
         authApi.me(),
         monitorsApi.list(0, 50),
-        incidentsApi.listAll(0, 30),
+        incidentsApi.listAll(0, INCIDENT_PAGE_SIZE),
       ]);
       setUser(me);
       setMonitors(monPage.content);
@@ -99,9 +115,15 @@ export function App() {
         Object.fromEntries(detailEntries.map((d) => [d.id, d.uptime]))
       );
       setLastSyncedAt(new Date());
+      setConnectionLost(false);
     } catch {
       if (!getToken()) {
+        // apiFetch clears the token on 401: the session expired, so sign out.
         setAuthenticated(false);
+      } else {
+        // Anything else (network error, proxy 502, timeout) means the data on screen
+        // is no longer live. Keep it, but say so loudly instead of showing stale green.
+        setConnectionLost(true);
       }
     } finally {
       setInitialLoading(false);
@@ -111,10 +133,39 @@ export function App() {
   useEffect(() => {
     if (!authenticated) return;
     void loadData();
-    const timer = window.setInterval(() => {
-      void loadData();
-    }, 15_000);
-    return () => window.clearInterval(timer);
+
+    // One timer, re-armed after each poll, so the cadence follows tab visibility.
+    // `generation` makes sure only one polling loop is ever alive: starting a new loop
+    // invalidates an older one whose request is still in flight. `cancelled` stops
+    // re-arming after unmount/logout.
+    let timer = 0;
+    let generation = 0;
+    let cancelled = false;
+
+    const schedule = (gen: number) => {
+      if (cancelled || gen !== generation) return;
+      const delay = document.visibilityState === 'visible' ? POLL_VISIBLE_MS : POLL_HIDDEN_MS;
+      timer = window.setTimeout(async () => {
+        await loadData();
+        schedule(gen);
+      }, delay);
+    };
+
+    // Coming back to the tab: refresh at once, then resume the fast cadence.
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      window.clearTimeout(timer);
+      const gen = ++generation;
+      void loadData().then(() => schedule(gen));
+    };
+
+    schedule(generation);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [authenticated, loadData]);
 
   useEffect(() => {
@@ -143,10 +194,10 @@ export function App() {
     }
     setTab(nextTab);
     setSelectedId(nextSelectedId);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
   }
 
-  function handleLogout() {
+  const resetSession = useCallback(() => {
     clearToken();
     setAuthenticated(false);
     setUser(null);
@@ -158,10 +209,27 @@ export function App() {
     setHoveredMonitorId(null);
     setInitialLoading(false);
     setLastSyncedAt(null);
+    setConnectionLost(false);
     if (window.location.hash) {
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
+  }, []);
+
+  function handleLogout() {
+    resetSession();
+    setAuthNotice(null);
   }
+
+  // Any API call that gets 401 (token expired after 60 min) signs out with an explanation,
+  // instead of silently dropping the user back on the sign-in screen.
+  useEffect(() => {
+    function handleExpired() {
+      resetSession();
+      setAuthNotice('Your session expired. Please sign in again.');
+    }
+    window.addEventListener(SESSION_EXPIRED_EVENT, handleExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, handleExpired);
+  }, [resetSession]);
 
   async function handleManualSync() {
     setSyncing(true);
@@ -189,10 +257,31 @@ export function App() {
   const animatedIncidents = useCountUp(initialLoading ? 0 : openIncidents, 550);
   const animatedLatency = useCountUp(initialLoading ? 0 : (avgLatency ?? 0), 550);
 
+  // Tab title + favicon carry status, so a background tab still tells you something broke.
+  useEffect(() => {
+    if (!authenticated) {
+      document.title = 'PulseOps';
+      setFavicon('ok');
+      return;
+    }
+    if (connectionLost) {
+      document.title = '(offline) PulseOps';
+      setFavicon('stale');
+    } else if (downCount > 0) {
+      document.title = `(${downCount} down) PulseOps`;
+      setFavicon('down');
+    } else {
+      document.title = 'PulseOps';
+      setFavicon('ok');
+    }
+  }, [authenticated, connectionLost, downCount]);
+
   if (!authenticated) {
     return (
       <AuthForm
+        notice={authNotice}
         onAuthenticated={() => {
+          setAuthNotice(null);
           setInitialLoading(true);
           setAuthenticated(true);
         }}
@@ -203,9 +292,16 @@ export function App() {
   const selectedMonitor = monitors.find((m) => m.id === selectedId) ?? null;
   const monitorNameById = new Map(monitors.map((m) => [m.id, m.name]));
 
-  const heroState = downCount > 0 ? 'down' : pendingCount > 0 || monitors.length === 0 ? 'degraded' : 'up';
-  const heroTitle =
-    monitors.length === 0
+  const heroState = connectionLost
+    ? 'stale'
+    : downCount > 0
+    ? 'down'
+    : pendingCount > 0 || monitors.length === 0
+    ? 'degraded'
+    : 'up';
+  const heroTitle = connectionLost
+    ? 'Status unknown: cannot reach PulseOps'
+    : monitors.length === 0
       ? 'No sites monitored yet'
       : downCount > 0
       ? `${downCount} ${downCount === 1 ? 'site' : 'sites'} down`
@@ -256,6 +352,7 @@ export function App() {
               className={`nav-pill ${tab === 'monitors' ? 'active' : ''}`}
               onClick={() => navigate('monitors', null)}
             >
+              <Activity size={15} aria-hidden="true" />
               Monitors
             </button>
             <button
@@ -263,6 +360,7 @@ export function App() {
               className={`nav-pill ${tab === 'incidents' ? 'active' : ''}`}
               onClick={() => navigate('incidents', null)}
             >
+              <TriangleAlert size={15} aria-hidden="true" />
               Incidents
               {openIncidents > 0 && <span className="nav-count">{openIncidents}</span>}
             </button>
@@ -271,34 +369,48 @@ export function App() {
 
         <div className="topbar-right">
           {user?.email === 'demo@pulseops.dev' && (
-            <span className="demo-pill" title="Shared live demo sandbox">
-              DEMO
-            </span>
+            <Tooltip content="Shared live demo sandbox: anyone can sign in to this account">
+              <span className="demo-pill" tabIndex={0}>
+                DEMO
+              </span>
+            </Tooltip>
           )}
-          <button
-            type="button"
-            className="btn-ghost sync-btn"
-            disabled={syncing}
-            onClick={handleManualSync}
-            title={lastSyncedAt ? `Last synced at ${lastSyncedAt.toLocaleTimeString()}` : 'Sync now'}
+          <Tooltip
+            content={
+              lastSyncedAt
+                ? `Last synced at ${lastSyncedAt.toLocaleTimeString()} · auto-refreshes every 15s`
+                : 'Fetch the latest status now'
+            }
           >
-            <span className={`sync-icon ${syncing ? 'spinning' : ''}`} aria-hidden="true">
-              ↻
-            </span>
-            {syncing ? 'Syncing' : 'Sync'}
-          </button>
+            <button
+              type="button"
+              className="btn-ghost sync-btn"
+              disabled={syncing}
+              onClick={handleManualSync}
+            >
+              <RefreshCw size={14} className={`sync-icon ${syncing ? 'spinning' : ''}`} aria-hidden="true" />
+              {syncing ? 'Syncing' : 'Sync'}
+            </button>
+          </Tooltip>
           {user && <span className="user-pill">{user.email}</span>}
           <button type="button" className="btn-ghost" onClick={handleLogout}>
+            <LogOut size={14} aria-hidden="true" />
             Sign out
           </button>
         </div>
       </header>
 
       <main className="container stack-lg">
+        {connectionLost && (
+          <ConnectionBanner lastSyncedAt={lastSyncedAt} retrying={syncing} onRetry={handleManualSync} />
+        )}
+
         {tab === 'monitors' && selectedMonitor ? (
           <MonitorDetail
+            key={selectedMonitor.id}
             monitor={selectedMonitor}
             onBack={() => navigate('monitors', null)}
+            onDeleted={() => navigate('monitors', null)}
             onRefresh={loadData}
           />
         ) : tab === 'monitors' ? (
@@ -364,76 +476,27 @@ export function App() {
                 />
 
                 {monitors.length > 0 && (
-                  <GlobalGlobe
-                    monitors={monitors}
-                    hoveredMonitorId={hoveredMonitorId}
-                    onHoverMonitor={setHoveredMonitorId}
-                    onSelect={(id) => navigate('monitors', id)}
-                  />
+                  // The globe is decoration: if it ever fails (old browser, no canvas), drop it, keep the app.
+                  <ErrorBoundary fallback={null}>
+                    <GlobalGlobe
+                      monitors={monitors}
+                      hoveredMonitorId={hoveredMonitorId}
+                      onHoverMonitor={setHoveredMonitorId}
+                      onSelect={(id) => navigate('monitors', id)}
+                    />
+                  </ErrorBoundary>
                 )}
               </div>
             )}
           </>
         ) : (
-          <section className="card dash-enter">
-            <div className="section-header">
-              <h2>Incidents <span className="mono muted">({incidents.length})</span></h2>
-              <button type="button" className="btn-ghost" onClick={loadData}>
-                Refresh
-              </button>
-            </div>
-            {incidents.length === 0 ? (
-              <div className="empty-state">
-                No downtime recorded — all endpoints have stayed healthy.
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Site</th>
-                      <th>Status</th>
-                      <th>Opened</th>
-                      <th>Resolved</th>
-                      <th>Cause</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {incidents.map((inc) => (
-                      <tr
-                        key={inc.id}
-                        className="clickable"
-                        onClick={() => navigate('monitors', inc.monitorId)}
-                      >
-                        <td className="fw-600">
-                          {monitorNameById.get(inc.monitorId) ?? `Monitor #${inc.monitorId}`}
-                        </td>
-                        <td>
-                          <span
-                            className={
-                              inc.status === 'OPEN' ? 'badge badge-down' : 'badge badge-up'
-                            }
-                          >
-                            {inc.status}
-                          </span>
-                        </td>
-                        <td className="mono" title={new Date(inc.openedAt).toLocaleString()}>
-                          {formatFriendlyDate(inc.openedAt)}
-                        </td>
-                        <td
-                          className="mono"
-                          title={inc.resolvedAt ? new Date(inc.resolvedAt).toLocaleString() : undefined}
-                        >
-                          {inc.resolvedAt ? formatFriendlyDate(inc.resolvedAt) : 'Ongoing'}
-                        </td>
-                        <td className="muted">{inc.lastError ?? '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+          <IncidentsView
+            incidents={incidents}
+            pageSize={INCIDENT_PAGE_SIZE}
+            monitorNameById={monitorNameById}
+            onSelectMonitor={(id) => navigate('monitors', id)}
+            onRefresh={loadData}
+          />
         )}
       </main>
 
