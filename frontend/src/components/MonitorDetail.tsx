@@ -1,432 +1,137 @@
-import { useEffect, useMemo, useState } from 'react';
-import { geoDistance, geoGraticule10, geoMercator, geoPath } from 'd3-geo';
-import { feature } from 'topojson-client';
-import type { Topology, GeometryCollection } from 'topojson-specification';
-import worldAtlas from 'world-atlas/countries-110m.json';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  Clock,
+  ExternalLink,
+  Hourglass,
+  Pause,
+  Pencil,
+  Play,
+  ShieldCheck,
+  Timer,
+  Trash2,
+  TriangleAlert,
+  Zap,
+} from 'lucide-react';
 import { incidentsApi, monitorsApi } from '../api/client';
 import type { CheckResult, Incident, Monitor, UptimeResponse } from '../api/types';
+import { formatAgo, formatDuration, humanizeCheckError } from '../utils/format';
+import { probeDistanceKm } from '../utils/geo';
+import { monitorState } from '../utils/monitor';
+import { CheckTip } from './CheckTip';
+import { EmptyState } from './EmptyState';
+import {
+  checkNowWithFeedback,
+  deleteMonitorWithFeedback,
+  toggleMonitorWithFeedback,
+} from './feedback-actions';
+import { useFeedback } from './feedback-context';
+import { MonitorFormModal } from './MonitorFormModal';
+import { ResponseChart } from './ResponseChart';
+import { ServerMap } from './ServerMap';
+import { StatusBadge } from './StatusBadge';
+import { Tooltip } from './Tooltip';
 
 interface MonitorDetailProps {
   monitor: Monitor;
   onBack: () => void;
   onRefresh: () => Promise<void>;
+  /** Called after the monitor was deleted (the page should close). */
+  onDeleted: () => void;
 }
 
-function LatencySparkline({ results }: { results: CheckResult[] }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+/** Checks fetched per page: enough for meaningful avg/p95 and a readable chart. */
+const RESULTS_PAGE = 100;
+const INCIDENTS_LOADED = 20;
+const LOG_STEP = 20;
+const DAY_MS = 86_400_000;
 
-  const points = [...results]
-    .reverse()
-    .filter((r): r is CheckResult & { latencyMs: number } => r.latencyMs != null);
+// ── Derived numbers ───────────────────────────────────────────────────────────
 
-  if (points.length < 2) {
-    return (
-      <p className="muted" style={{ margin: 0, fontSize: '0.82rem' }}>
-        Waiting for at least 2 completed checks to plot response times.
-      </p>
-    );
-  }
-
-  const width = 440;
-  const height = 104;
-  const padX = 8;
-  const padTop = 10;
-  const padBottom = 10;
-
-  const values = points.map((p) => p.latencyMs);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const avg = Math.round(values.reduce((a, b) => a + b, 0) / values.length);
-  const sorted = [...values].sort((a, b) => a - b);
-  const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
-  const yMax = max > p95 * 2 && p95 > min ? Math.ceil(p95 * 1.25) : max;
-  const hasCappedSpikes = max > yMax;
-  const range = Math.max(yMax - min, 1);
-
-  const coords = points.map((p, idx) => {
-    const x = padX + (idx / (points.length - 1)) * (width - padX * 2);
-    const clamped = Math.min(p.latencyMs, yMax);
-    const y =
-      height -
-      padBottom -
-      ((clamped - min) / range) * (height - padTop - padBottom);
-    return { x, y, point: p, capped: p.latencyMs > yMax };
-  });
-
-  const avgY =
-    height -
-    padBottom -
-    ((Math.min(avg, yMax) - min) / range) * (height - padTop - padBottom);
-
-  const linePoints = coords
-    .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
-    .join(' ');
-  const areaPoints = `${padX},${height - padBottom} ${linePoints} ${width - padX},${height - padBottom}`;
-
-  const active = hoverIdx != null ? coords[hoverIdx] : null;
-
-  return (
-    <div className="stack" style={{ gap: '0.5rem' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-        <h3 style={{ margin: 0 }}>Latency history</h3>
-        <span className="mono" style={{ fontSize: '0.78rem' }}>
-          {active ? (
-            <>
-              <strong>{active.point.latencyMs} ms</strong>{' '}
-              <span className="muted">
-                · {new Date(active.point.checkedAt).toLocaleTimeString()}
-              </span>
-            </>
-          ) : (
-            <span className="muted">avg {avg} ms</span>
-          )}
-        </span>
-      </div>
-
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        className="sparkline-svg"
-        style={{ height: '104px' }}
-        onMouseLeave={() => setHoverIdx(null)}
-      >
-        <defs>
-          <linearGradient id="latFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#eef1f6" stopOpacity="0.16" />
-            <stop offset="100%" stopColor="#eef1f6" stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-
-        {/* Top / bottom bounds and average baseline */}
-        <line x1={padX} y1={padTop} x2={width - padX} y2={padTop} stroke="#1a202e" strokeWidth="0.7" />
-        <line
-          x1={padX}
-          y1={avgY}
-          x2={width - padX}
-          y2={avgY}
-          stroke="#2a3347"
-          strokeWidth="0.8"
-          strokeDasharray="3 3"
-        />
-        <line x1={padX} y1={height - padBottom} x2={width - padX} y2={height - padBottom} stroke="#1a202e" strokeWidth="0.7" />
-
-        <polygon points={areaPoints} fill="url(#latFill)" />
-        <polyline
-          fill="none"
-          stroke="#cbd5e1"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          points={linePoints}
-        />
-
-        {/* Highlight capped outlier spikes with a red dot and peak label */}
-        {coords
-          .filter((c) => c.capped)
-          .map((c) => {
-            const isPeak = c.point.latencyMs === max;
-            const anchor = c.x > width - 70 ? 'end' : c.x < 70 ? 'start' : 'middle';
-            return (
-              <g key={`spike-${c.point.id}`}>
-                <circle
-                  cx={c.x}
-                  cy={c.y}
-                  r="3.2"
-                  fill="#ef4444"
-                  stroke="#090b0f"
-                  strokeWidth="1.2"
-                />
-                {isPeak && (
-                  <text
-                    x={c.x}
-                    y={Math.max(8, c.y - 5)}
-                    textAnchor={anchor}
-                    fill="#f87171"
-                    fontSize="8.5"
-                    fontFamily="var(--font-mono)"
-                  >
-                    {c.point.latencyMs} ms
-                  </text>
-                )}
-              </g>
-            );
-          })}
-
-        {/* Crosshair + highlighted point on hover */}
-        {active && (
-          <g>
-            <line
-              x1={active.x}
-              y1={padTop}
-              x2={active.x}
-              y2={height - padBottom}
-              stroke="#3b465e"
-              strokeWidth="1"
-              strokeDasharray="2 2"
-            />
-            <circle
-              cx={active.x}
-              cy={active.y}
-              r="3.8"
-              fill={active.point.success ? '#22c55e' : '#ef4444'}
-              stroke="#090b0f"
-              strokeWidth="1.5"
-            />
-          </g>
-        )}
-
-        {/* Invisible wide hit columns for smooth hover */}
-        {coords.map((c, idx) => {
-          const colW = (width - padX * 2) / coords.length;
-          return (
-            <rect
-              key={c.point.id}
-              x={c.x - colW / 2}
-              y={0}
-              width={colW}
-              height={height}
-              fill="transparent"
-              style={{ cursor: 'crosshair' }}
-              onMouseEnter={() => setHoverIdx(idx)}
-            />
-          );
-        })}
-      </svg>
-
-      <div
-        style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}
-        className="muted mono"
-        title={hasCappedSpikes ? `Y-axis capped at ${yMax} ms so spikes don't flatten the chart` : undefined}
-      >
-        <span>min {min} ms</span>
-        <span>max {max} ms</span>
-      </div>
-    </div>
-  );
+interface CurrentState {
+  /** Headline, e.g. "Up for 3d 4h". */
+  text: string;
+  tone: 'up' | 'down' | 'muted';
+  /** Explains where the number comes from (tooltip). */
+  detail?: string;
 }
-
-const PROBE_COORDS: [number, number] = [16.3738, 48.2082]; // Azure Austria East (Vienna)
 
 /**
- * Real Natural Earth world map plotting the resolved target server coordinates.
+ * How long the monitor has been in its current state.
+ * Uses the open incident when down; otherwise the newest failure in the loaded checks
+ * or the newest resolved incident, whichever is more recent. Approximate by design:
+ * a failure older than the loaded checks and below the alert threshold is not visible here.
  */
-function ServerWorldMap({ monitor }: { monitor: Monitor }) {
-  const hasCoords = monitor.geoLat != null && monitor.geoLon != null;
+function currentState(m: Monitor, results: CheckResult[], incidents: Incident[], nowMs: number): CurrentState {
+  const state = monitorState(m);
+  if (state === 'paused') return { text: 'Paused: no checks are running', tone: 'muted' };
+  if (state === 'pending') return { text: 'Waiting for the first check', tone: 'muted' };
 
-  const { countryPaths, graticulePath, pin, probePin, arcPath, distanceKm } =
-    useMemo(() => {
-      const width = 640;
-      const height = 300;
-      const projection = geoMercator();
-
-      if (hasCoords) {
-        const route = {
-          type: 'LineString' as const,
-          coordinates: [PROBE_COORDS, [monitor.geoLon!, monitor.geoLat!]] as [number, number][],
-        };
-        projection.fitExtent(
-          [
-            [115, 58],
-            [width - 115, height - 72],
-          ],
-          route
-        );
-        if (projection.scale() > 420) {
-          const midLon = (PROBE_COORDS[0] + monitor.geoLon!) / 2;
-          const midLat = (PROBE_COORDS[1] + monitor.geoLat!) / 2;
-          projection
-            .scale(420)
-            .center([midLon, midLat])
-            .translate([width / 2, height / 2]);
-        } else if (projection.scale() < 95) {
-          projection.scale(95);
-        }
-      } else {
-        projection.scale(105).center([10, 25]).translate([width / 2, height / 2]);
-      }
-
-      const pathGen = geoPath(projection);
-
-      const topology = worldAtlas as unknown as Topology<{
-        countries: GeometryCollection;
-      }>;
-      const countries = feature(topology, topology.objects.countries);
-      const paths = countries.features
-        .filter((f) => String(f.id) !== '010') // Hide Antarctica on Mercator
-        .map((f, idx) => ({
-          id: f.id ?? idx,
-          d: pathGen(f) ?? '',
-        }));
-
-      const graticule = pathGen(geoGraticule10()) ?? '';
-
-      const projected = hasCoords
-        ? projection([monitor.geoLon!, monitor.geoLat!])
-        : null;
-      const probe = projection(PROBE_COORDS);
-      let arc: string | null = null;
-      if (probe && projected) {
-        const dx = projected[0] - probe[0];
-        const dy = projected[1] - probe[1];
-        const distPx = Math.hypot(dx, dy);
-        const lift = Math.min(75, Math.max(22, distPx * 0.24));
-        const mx = (probe[0] + projected[0]) / 2;
-        const my = (probe[1] + projected[1]) / 2 - lift;
-        arc = `M ${probe[0].toFixed(1)} ${probe[1].toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${projected[0].toFixed(1)} ${projected[1].toFixed(1)}`;
-      }
-      const dist = hasCoords
-        ? Math.round(geoDistance(PROBE_COORDS, [monitor.geoLon!, monitor.geoLat!]) * 6371)
-        : null;
-
+  if (state === 'down') {
+    const open = incidents.find((i) => i.status === 'OPEN');
+    if (open) {
       return {
-        countryPaths: paths,
-        graticulePath: graticule,
-        pin: projected,
-        probePin: probe,
-        arcPath: arc,
-        distanceKm: dist,
+        text: `Down for ${formatDuration(nowMs - new Date(open.openedAt).getTime())}`,
+        tone: 'down',
+        detail: `Incident open since ${new Date(open.openedAt).toLocaleString()}`,
       };
-    }, [hasCoords, monitor.geoLat, monitor.geoLon]);
+    }
+    // Failing, but below the alert threshold: count from the start of the failure streak.
+    let start: CheckResult | null = null;
+    for (const r of results) {
+      if (r.success) break;
+      start = r;
+    }
+    return {
+      text: start ? `Down for ${formatDuration(nowMs - new Date(start.checkedAt).getTime())}` : 'Down',
+      tone: 'down',
+      detail: `Failing, no incident yet: alerts after ${m.failureThreshold} failed checks in a row`,
+    };
+  }
 
-  const pinColor =
-    !monitor.enabled
-      ? '#8690a2'
-      : monitor.lastStatus === 'DOWN'
-      ? '#ef4444'
-      : monitor.lastStatus === 'UP'
-      ? '#22c55e'
-      : '#eab308';
+  // UP
+  const failIdx = results.findIndex((r) => !r.success);
+  const recoveredAt = failIdx > 0 ? new Date(results[failIdx - 1].checkedAt).getTime() : null;
+  const lastResolved = incidents.find((i) => i.resolvedAt)?.resolvedAt;
+  const resolvedAt = lastResolved ? new Date(lastResolved).getTime() : null;
+  const since = Math.max(recoveredAt ?? 0, resolvedAt ?? 0);
 
-  const locationLabel = [monitor.geoCity, monitor.geoCountry].filter(Boolean).join(', ');
-
-  return (
-    <div className="viz-box">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h3 style={{ margin: 0 }}>Server location</h3>
-        <span className="mono muted" style={{ fontSize: '0.75rem' }}>
-          {monitor.targetIp ?? 'Unresolved'}
-        </span>
-      </div>
-
-      <div className="map-stage">
-        <svg
-          viewBox="0 0 640 300"
-          style={{
-            display: 'block',
-            width: '100%',
-            height: 'auto',
-            aspectRatio: '640 / 300',
-            background: 'radial-gradient(circle at 50% 45%, #0e1624 0%, #070a10 85%)',
-            borderRadius: '10px',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
-          }}
-        >
-        <defs>
-          <radialGradient id="oceanGrad" cx="50%" cy="45%" r="60%">
-            <stop offset="0%" stopColor="#111b2c" />
-            <stop offset="100%" stopColor="#070a11" />
-          </radialGradient>
-          {probePin && pin && (
-            <linearGradient
-              id="routeBeam"
-              gradientUnits="userSpaceOnUse"
-              x1={probePin[0]}
-              y1={probePin[1]}
-              x2={pin[0]}
-              y2={pin[1]}
-            >
-              <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.85" />
-              <stop offset="100%" stopColor={pinColor} stopOpacity="0.95" />
-            </linearGradient>
-          )}
-        </defs>
-
-        <path d={graticulePath} fill="none" stroke="#162134" strokeWidth="0.55" />
-
-        <g>
-          {countryPaths.map((c) => (
-            <path
-              key={c.id}
-              d={c.d}
-              fill="#192336"
-              stroke="#2b3a55"
-              strokeWidth="0.65"
-            />
-          ))}
-        </g>
-
-        {arcPath && (
-          <g>
-            <path
-              d={arcPath}
-              fill="none"
-              stroke="url(#routeBeam)"
-              strokeOpacity="0.55"
-              strokeWidth="1.4"
-              strokeDasharray="3 4"
-              strokeLinecap="round"
-            />
-            <g
-              className="route-packet"
-              style={{ offsetPath: `path("${arcPath}")` }}
-            >
-              <circle r="5" fill={pinColor} fillOpacity="0.22" />
-              <circle r="2.4" fill={pinColor} stroke="#090b0f" strokeWidth="0.8" />
-            </g>
-          </g>
-        )}
-
-        {probePin && (
-          <g>
-            <circle cx={probePin[0]} cy={probePin[1]} r="6.5" fill="#38bdf8" fillOpacity="0.16" />
-            <circle cx={probePin[0]} cy={probePin[1]} r="3.5" fill="#38bdf8" stroke="#090b0f" strokeWidth="1.2" />
-            <text
-              x={probePin[0] + 9}
-              y={probePin[1] + 3}
-              fill="#7dd3fc"
-              fontSize="8.5"
-              fontFamily="var(--font-mono)"
-            >
-              Austria East
-            </text>
-          </g>
-        )}
-
-        {pin && (
-          <g>
-            <circle
-              cx={pin[0]}
-              cy={pin[1]}
-              r="5"
-              fill="none"
-              stroke={pinColor}
-              strokeWidth="1.5"
-              className="map-pulse-ring"
-              style={{ transformOrigin: `${pin[0]}px ${pin[1]}px` }}
-            />
-            <circle cx={pin[0]} cy={pin[1]} r="10" fill={pinColor} fillOpacity="0.18" />
-            <circle cx={pin[0]} cy={pin[1]} r="4.5" fill={pinColor} stroke="#090b0f" strokeWidth="1.5" />
-          </g>
-        )}
-        </svg>
-
-        {distanceKm != null && (
-          <div className="map-hud mono">
-            Vienna → {locationLabel || 'Target'} · {distanceKm.toLocaleString()} km
-            {monitor.lastResponseMs != null ? ` · ${monitor.lastResponseMs} ms` : ''}
-          </div>
-        )}
-      </div>
-
-      {!hasCoords && (
-        <div className="muted" style={{ fontSize: '0.78rem' }}>
-          Location pending next check
-        </div>
-      )}
-    </div>
-  );
+  if (since > 0) {
+    return {
+      text: `Up for ${formatDuration(nowMs - since)}`,
+      tone: 'up',
+      detail: `Healthy since ${new Date(since).toLocaleString()}`,
+    };
+  }
+  return {
+    text: `Up · no downtime in ${formatDuration(nowMs - new Date(m.createdAt).getTime())}`,
+    tone: 'up',
+    detail: `No failed checks or incidents since monitoring began (${new Date(m.createdAt).toLocaleDateString()})`,
+  };
 }
 
-function formatFriendlyDate(iso: string): string {
+function nextCheckText(m: Monitor, nowMs: number): string | null {
+  if (!m.enabled || !m.lastCheckedAt) return null;
+  const rem = Math.ceil((new Date(m.lastCheckedAt).getTime() + m.intervalMinutes * 60_000 - nowMs) / 1000);
+  if (rem <= 0) return 'next check due now';
+  return `next in ${Math.floor(rem / 60)}:${String(rem % 60).padStart(2, '0')}`;
+}
+
+function formatPct(pct: number | null | undefined, digits = 2): string {
+  return pct == null ? '—' : `${pct.toFixed(pct === 100 ? 0 : digits)}%`;
+}
+
+function uptimeTone(pct: number | null | undefined): string {
+  if (pct == null) return '';
+  return pct >= 99 ? 'uptime-good' : pct >= 95 ? 'uptime-warn' : 'uptime-bad';
+}
+
+function latencyTone(ms: number | null): string {
+  if (ms == null) return 'muted';
+  return ms < 300 ? '' : ms < 1000 ? 'uptime-warn' : 'uptime-bad';
+}
+
+function friendlyDate(iso: string): string {
   return new Date(iso).toLocaleString(undefined, {
     month: 'short',
     day: 'numeric',
@@ -435,321 +140,461 @@ function formatFriendlyDate(iso: string): string {
   });
 }
 
-function historyCaveat(createdAt: string, windowHours: number): string | null {
-  const ageHours = Math.max(1, Math.floor((Date.now() - new Date(createdAt).getTime()) / 3_600_000));
-  if (ageHours >= windowHours) return null;
-  return `based on ${ageHours} ${ageHours === 1 ? 'hour' : 'hours'} of history`;
+function incidentDuration(inc: Incident, nowMs: number): number {
+  const end = inc.resolvedAt ? new Date(inc.resolvedAt).getTime() : nowMs;
+  return end - new Date(inc.openedAt).getTime();
 }
 
-export function MonitorDetail({ monitor, onBack, onRefresh }: MonitorDetailProps) {
+// ── Page ─────────────────────────────────────────────────────────────────────
+
+export function MonitorDetail({ monitor, onBack, onRefresh, onDeleted }: MonitorDetailProps) {
+  const feedback = useFeedback();
   const [uptime, setUptime] = useState<UptimeResponse | null>(null);
   const [results, setResults] = useState<CheckResult[]>([]);
+  const [totalResults, setTotalResults] = useState(0);
+  const [pagesLoaded, setPagesLoaded] = useState(1);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [hoveredCheck, setHoveredCheck] = useState<CheckResult | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [busy, setBusy] = useState<'check' | 'toggle' | 'delete' | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [logCount, setLogCount] = useState(LOG_STEP);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  async function loadDetail(showSpinner: boolean) {
-    if (showSpinner) setLoading(true);
-    try {
-      const [u, r, inc] = await Promise.all([
-        monitorsApi.uptime(monitor.id),
-        monitorsApi.results(monitor.id, 0, 30),
-        incidentsApi.listForMonitor(monitor.id, 0, 10),
-      ]);
-      setUptime(u);
-      setResults(r.content);
-      setIncidents(inc.content);
-    } finally {
-      setLoading(false);
-    }
-  }
+  const loadDetail = useCallback(
+    async (pages: number) => {
+      try {
+        const [u, r, inc] = await Promise.all([
+          monitorsApi.uptime(monitor.id),
+          // Re-fetch everything already shown in one request, so polling never drops "Show more" rows.
+          monitorsApi.results(monitor.id, 0, RESULTS_PAGE * pages),
+          incidentsApi.listForMonitor(monitor.id, 0, INCIDENTS_LOADED),
+        ]);
+        setUptime(u);
+        setResults(r.content);
+        setTotalResults(r.totalElements);
+        setIncidents(inc.content);
+        setLoadError(false);
+      } catch {
+        setLoadError(true);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [monitor.id]
+  );
+
+  // Reload whenever a new check lands (App polls the monitor list).
+  useEffect(() => {
+    void loadDetail(pagesLoaded);
+    // pagesLoaded is read, not tracked: "Show more" loads its own page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadDetail, monitor.lastCheckedAt, monitor.enabled]);
 
   useEffect(() => {
-    void loadDetail(true);
-  }, [monitor.id, monitor.lastCheckedAt]);
-
-  async function handleRefresh() {
-    setRefreshing(true);
-    try {
-      await Promise.all([onRefresh(), loadDetail(false)]);
-    } finally {
-      setRefreshing(false);
-    }
-  }
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   async function handleCheckNow() {
-    setChecking(true);
+    setBusy('check');
     try {
-      await monitorsApi.checkNow(monitor.id);
-      await Promise.all([onRefresh(), loadDetail(false)]);
+      if (await checkNowWithFeedback(monitor, feedback.toast)) {
+        await Promise.all([onRefresh(), loadDetail(pagesLoaded)]);
+      }
     } finally {
-      setChecking(false);
+      setBusy(null);
     }
   }
 
-  function formatPct(pct: number | null | undefined) {
-    return pct == null ? '—' : `${pct.toFixed(2)}%`;
+  async function handleToggle() {
+    setBusy('toggle');
+    try {
+      if (await toggleMonitorWithFeedback(monitor, feedback.toast)) await onRefresh();
+    } finally {
+      setBusy(null);
+    }
   }
 
-  const bars = [...results].slice(0, 30).reverse();
+  async function handleDelete() {
+    setBusy('delete');
+    try {
+      if (await deleteMonitorWithFeedback(monitor, feedback)) {
+        onDeleted();
+        await onRefresh();
+        return;
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleShowMore() {
+    const next = logCount + LOG_STEP;
+    if (next > results.length && results.length < totalResults) {
+      setLoadingMore(true);
+      try {
+        const page = await monitorsApi.results(monitor.id, pagesLoaded, RESULTS_PAGE);
+        setResults((prev) => {
+          const seen = new Set(prev.map((r) => r.id));
+          return [...prev, ...page.content.filter((r) => !seen.has(r.id))];
+        });
+        setPagesLoaded((p) => p + 1);
+      } catch {
+        feedback.toast('Could not load older checks.', 'error');
+      } finally {
+        setLoadingMore(false);
+      }
+    }
+    setLogCount(next);
+  }
+
+  const state = currentState(monitor, results, incidents, nowMs);
+  const nextCheck = nextCheckText(monitor, nowMs);
+
+  // Stats over the most recent page only, so the window is stable as the log grows.
+  const recent = results.slice(0, RESULTS_PAGE);
+  const latencies = recent
+    .filter((r) => r.success && r.latencyMs != null)
+    .map((r) => r.latencyMs as number)
+    .sort((a, b) => a - b);
+  const avgMs = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+  const p95Ms = latencies.length ? latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))] : null;
+  const windowLabel =
+    recent.length > 1
+      ? `last ${recent.length} checks · ${formatDuration(nowMs - new Date(recent[recent.length - 1].checkedAt).getTime())}`
+      : null;
+
+  const incidents30d = incidents.filter((i) => nowMs - new Date(i.openedAt).getTime() <= 30 * DAY_MS);
+  const resolved30d = incidents30d.filter((i) => i.resolvedAt);
+  const mttrMs = resolved30d.length
+    ? resolved30d.reduce((sum, i) => sum + incidentDuration(i, nowMs), 0) / resolved30d.length
+    : null;
+  const incidentsCapped = incidents30d.length === INCIDENTS_LOADED;
+
+  const distanceKm = probeDistanceKm(monitor);
+  const locationLabel = [monitor.geoCity, monitor.geoCountry].filter(Boolean).join(', ');
+  const shownLog = results.slice(0, logCount);
+  const canShowMore = logCount < results.length || results.length < totalResults;
 
   return (
-    <div className="stack-lg dash-enter">
+    <div className="detail-page dash-enter">
+      {editing && (
+        <MonitorFormModal monitor={monitor} onClose={() => setEditing(false)} onSaved={onRefresh} />
+      )}
+
       <div className="detail-topbar">
         <button type="button" className="btn-ghost" onClick={onBack}>
-          ← All monitors
+          <ArrowLeft size={15} aria-hidden="true" />
+          All monitors
         </button>
-        <div className="toolbar">
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={checking}
-            onClick={handleCheckNow}
-          >
-            {checking ? 'Checking...' : 'Check now'}
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
-            disabled={refreshing}
-            onClick={handleRefresh}
-          >
-            {refreshing ? 'Syncing...' : 'Refresh'}
-          </button>
-        </div>
       </div>
 
-      <div className="detail-header">
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0 }}>{monitor.name}</h2>
-            {!monitor.enabled ? (
-              <span className="badge badge-paused">
-                <span className="dot dot-paused" />
-                PAUSED
-              </span>
-            ) : monitor.lastStatus === 'UP' ? (
-              <span className="badge badge-up">
-                <span className="dot dot-up" />
-                UP
-              </span>
-            ) : monitor.lastStatus === 'DOWN' ? (
-              <span className="badge badge-down">
-                <span className="dot dot-down" />
-                DOWN
-              </span>
-            ) : (
-              <span className="badge badge-degraded">
-                <span className="dot dot-degraded" />
-                PENDING
-              </span>
-            )}
+      {/* ── Header ─────────────────────────────────────────────────────────── */}
+      <header className={`detail-hero detail-hero-${monitorState(monitor)}`}>
+        <div className="detail-hero-main">
+          <div className="detail-title-row">
+            <h1 className="detail-title">{monitor.name}</h1>
+            <StatusBadge monitor={monitor} large />
           </div>
-          <a
-            href={monitor.url}
-            target="_blank"
-            rel="noreferrer"
-            className="mono muted external-url-link"
-            style={{ fontSize: '0.8rem' }}
-          >
-            {monitor.url} ↗
+          <a href={monitor.url} target="_blank" rel="noreferrer" className="detail-url mono">
+            {monitor.url}
+            <ExternalLink size={12} aria-hidden="true" />
           </a>
+          <div className="detail-state-line">
+            <Tooltip content={state.detail ?? state.text}>
+              <strong className={`detail-state detail-state-${state.tone}`} tabIndex={0}>
+                {state.text}
+              </strong>
+            </Tooltip>
+            {monitor.lastCheckedAt && (
+              <span className="muted">· checked {formatAgo(monitor.lastCheckedAt, nowMs)}</span>
+            )}
+            {nextCheck && <span className="muted mono">· {nextCheck}</span>}
+          </div>
+          <div className="detail-chips">
+            <span className="chip">
+              <Clock size={12} aria-hidden="true" />
+              Every {monitor.intervalMinutes} min
+            </span>
+            <span className="chip">
+              <Timer size={12} aria-hidden="true" />
+              {monitor.timeoutSeconds}s timeout
+            </span>
+            <span className="chip">
+              <TriangleAlert size={12} aria-hidden="true" />
+              Alert after {monitor.failureThreshold} failed {monitor.failureThreshold === 1 ? 'check' : 'checks'}
+            </span>
+          </div>
         </div>
-        <span className="mono muted" style={{ fontSize: '0.78rem' }}>
-          {monitor.intervalMinutes}m interval · {monitor.timeoutSeconds}s timeout · Alerts after{' '}
-          {monitor.failureThreshold} failed {monitor.failureThreshold === 1 ? 'check' : 'checks'}
-        </span>
-      </div>
+
+        <div className="detail-actions">
+          <button type="button" className="btn-primary" disabled={busy != null || !monitor.enabled} onClick={handleCheckNow}>
+            <Zap size={14} aria-hidden="true" />
+            {busy === 'check' ? 'Checking...' : 'Check now'}
+          </button>
+          <button type="button" className="btn-ghost" disabled={busy != null} onClick={() => setEditing(true)}>
+            <Pencil size={14} aria-hidden="true" />
+            Edit
+          </button>
+          <button type="button" className="btn-ghost" disabled={busy != null} onClick={handleToggle}>
+            {monitor.enabled ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+            {monitor.enabled ? 'Pause' : 'Resume'}
+          </button>
+          <Tooltip content="Delete monitor">
+            <button
+              type="button"
+              className="btn-danger icon-only"
+              disabled={busy != null}
+              onClick={handleDelete}
+              aria-label={`Delete ${monitor.name}`}
+            >
+              <Trash2 size={15} aria-hidden="true" />
+            </button>
+          </Tooltip>
+        </div>
+      </header>
 
       {loading ? (
-        <div className="card">
-          <p className="muted" style={{ margin: 0 }}>Loading check history...</p>
-        </div>
+        <DetailSkeleton />
       ) : (
         <>
-          {uptime && (
-            <div className="stats-grid">
-              <div className="stat-box">
-                <span className="muted" style={{ fontSize: '0.78rem' }}>Last 24 hours</span>
-                <strong>{formatPct(uptime.last24Hours.uptimePercentage)}</strong>
-                <small className="mono muted">
-                  {uptime.last24Hours.totalChecks === 0
-                    ? 'Waiting for checks'
-                    : `${uptime.last24Hours.successfulChecks}/${uptime.last24Hours.totalChecks} passed`}
-                  {historyCaveat(monitor.createdAt, 24)
-                    ? ` · ${historyCaveat(monitor.createdAt, 24)}`
-                    : ''}
-                </small>
-              </div>
-              <div className="stat-box">
-                <span className="muted" style={{ fontSize: '0.78rem' }}>Last 7 days</span>
-                <strong>{formatPct(uptime.last7Days.uptimePercentage)}</strong>
-                <small className="mono muted">
-                  {uptime.last7Days.totalChecks === 0
-                    ? 'Waiting for checks'
-                    : `${uptime.last7Days.successfulChecks}/${uptime.last7Days.totalChecks} passed`}
-                  {historyCaveat(monitor.createdAt, 168)
-                    ? ` · ${historyCaveat(monitor.createdAt, 168)}`
-                    : ''}
-                </small>
-              </div>
-              <div className="stat-box">
-                <span className="muted" style={{ fontSize: '0.78rem' }}>Last 30 days</span>
-                <strong>{formatPct(uptime.last30Days.uptimePercentage)}</strong>
-                <small className="mono muted">
-                  {uptime.last30Days.totalChecks === 0
-                    ? 'Waiting for checks'
-                    : `${uptime.last30Days.successfulChecks}/${uptime.last30Days.totalChecks} passed`}
-                  {historyCaveat(monitor.createdAt, 720)
-                    ? ` · ${historyCaveat(monitor.createdAt, 720)}`
-                    : ''}
-                </small>
-              </div>
-            </div>
+          {loadError && (
+            <div className="alert-error">Could not load this monitor's history. Retrying on the next update.</div>
           )}
 
-          <div className="viz-grid">
-            <div className="viz-box">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-                <h3 style={{ margin: 0 }}>Check timeline ({bars.length})</h3>
-                <span className="mono" style={{ fontSize: '0.76rem' }}>
-                  {hoveredCheck ? (
-                    <>
-                      <span style={{ color: hoveredCheck.success ? 'var(--up)' : 'var(--down)' }}>
-                        {hoveredCheck.success ? 'UP' : 'DOWN'}
-                      </span>{' '}
-                      <span className="muted">
-                        {hoveredCheck.statusCode ?? '—'} · {hoveredCheck.latencyMs ?? 0} ms ·{' '}
-                        {new Date(hoveredCheck.checkedAt).toLocaleTimeString()}
-                      </span>
-                    </>
-                  ) : (
-                    <span className="muted">Last {bars.length} checks</span>
-                  )}
-                </span>
-              </div>
-
-              <div
-                className="timeline-strip tall"
-                onMouseLeave={() => setHoveredCheck(null)}
+          {/* ── Stats ──────────────────────────────────────────────────────── */}
+          <div className="detail-stats">
+            <div className="stat-tile">
+              <span className="stat-label">Uptime · 24h</span>
+              <Tooltip
+                content={
+                  uptime
+                    ? `${uptime.last24Hours.successfulChecks} of ${uptime.last24Hours.totalChecks} checks passed in the last 24h`
+                    : 'No data'
+                }
               >
-                {Array.from({ length: Math.max(0, 30 - bars.length) }).map((_, idx) => (
-                  <div key={`empty-${idx}`} className="tl-cell tl-empty" />
-                ))}
-                {bars.map((r) => (
-                  <div
-                    key={r.id}
-                    className={`tl-cell ${r.success ? 'tl-up' : 'tl-down'} ${
-                      hoveredCheck && hoveredCheck.id !== r.id ? 'tl-dim' : ''
-                    }`}
-                    onMouseEnter={() => setHoveredCheck(r)}
-                  />
-                ))}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }} className="muted mono">
-                <span>{bars.length > 0 ? new Date(bars[0].checkedAt).toLocaleTimeString() : '—'}</span>
-                <span>{bars.length > 0 ? new Date(bars[bars.length - 1].checkedAt).toLocaleTimeString() : '—'}</span>
-              </div>
+                <strong className={`stat-value ${uptimeTone(uptime?.last24Hours.uptimePercentage)}`} tabIndex={0}>
+                  {formatPct(uptime?.last24Hours.uptimePercentage)}
+                </strong>
+              </Tooltip>
+              <span className="stat-sub mono">
+                7d {formatPct(uptime?.last7Days.uptimePercentage)} · 30d {formatPct(uptime?.last30Days.uptimePercentage)}
+              </span>
             </div>
-
-            <div className="viz-box">
-              <LatencySparkline results={results} />
+            <div className="stat-tile">
+              <span className="stat-label">Avg response</span>
+              <strong className={`stat-value ${latencyTone(avgMs)}`}>{avgMs != null ? `${avgMs} ms` : '—'}</strong>
+              <span className="stat-sub">{windowLabel ?? 'Waiting for checks'}</span>
+            </div>
+            <div className="stat-tile">
+              <span className="stat-label">P95 response</span>
+              <strong className={`stat-value ${latencyTone(p95Ms)}`}>{p95Ms != null ? `${p95Ms} ms` : '—'}</strong>
+              <span className="stat-sub">95% of checks were faster</span>
+            </div>
+            <div className="stat-tile">
+              <span className="stat-label">Incidents · 30d</span>
+              <strong className={`stat-value${incidents30d.length ? ' uptime-bad' : ' uptime-good'}`}>
+                {incidents30d.length}
+                {incidentsCapped ? '+' : ''}
+              </strong>
+              <span className="stat-sub">
+                {mttrMs != null
+                  ? `avg recovery ${formatDuration(mttrMs)}`
+                  : incidents30d.length
+                    ? 'ongoing'
+                    : 'no downtime'}
+              </span>
             </div>
           </div>
 
-          <ServerWorldMap monitor={monitor} />
+          <div className="detail-layout">
+            {/* ── Main column ─────────────────────────────────────────────── */}
+            <div className="detail-main">
+              <section className="card">
+                <div className="card-head">
+                  <h3>Response time</h3>
+                  {windowLabel && <span className="muted card-head-meta">{windowLabel}</span>}
+                </div>
+                <ResponseChart results={recent} />
+              </section>
 
-          <section className="card">
-            <h3>Check log</h3>
-            {results.length === 0 ? (
-              <div className="empty-state">
-                Waiting for the first check — results appear here automatically.
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Timestamp</th>
-                      <th>Result</th>
-                      <th>HTTP</th>
-                      <th>Latency</th>
-                      <th>Detail</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {results.slice(0, 15).map((r) => (
-                      <tr key={r.id}>
-                        <td className="mono" title={new Date(r.checkedAt).toLocaleString()}>
-                          {formatFriendlyDate(r.checkedAt)}
-                        </td>
-                        <td>
-                          <span className={r.success ? 'badge badge-up' : 'badge badge-down'}>
-                            {r.success ? 'UP' : 'DOWN'}
-                          </span>
-                        </td>
-                        <td className="mono">{r.statusCode ?? '—'}</td>
-                        <td className="mono">{r.latencyMs != null ? `${r.latencyMs} ms` : '—'}</td>
-                        <td className="muted">{r.errorDetail ?? '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+              <section className="card">
+                <div className="card-head">
+                  <h3>Check log</h3>
+                  {totalResults > 0 && (
+                    <span className="muted card-head-meta mono">
+                      {shownLog.length} of {totalResults.toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                {results.length === 0 ? (
+                  <EmptyState icon={Hourglass} title="Waiting for the first check">
+                    Results appear here automatically.
+                  </EmptyState>
+                ) : (
+                  <>
+                    <div className="table-wrap">
+                      <table className="log-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Time</th>
+                            <th scope="col">Result</th>
+                            <th scope="col">HTTP</th>
+                            <th scope="col" className="num">Response</th>
+                            <th scope="col">Detail</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {shownLog.map((r) => (
+                            <tr key={r.id} className={r.success ? undefined : 'log-row-fail'}>
+                              <Tooltip content={new Date(r.checkedAt).toLocaleString()}>
+                                <td className="mono">{friendlyDate(r.checkedAt)}</td>
+                              </Tooltip>
+                              <td>
+                                <span className="log-result">
+                                  <span className={`dot ${r.success ? 'dot-up' : 'dot-down'}`} aria-hidden="true" />
+                                  {r.success ? 'Up' : 'Down'}
+                                </span>
+                              </td>
+                              <td className="mono muted">{r.statusCode ?? '—'}</td>
+                              <td className={`mono num ${latencyTone(r.latencyMs)}`}>
+                                {r.latencyMs != null ? `${r.latencyMs} ms` : '—'}
+                              </td>
+                              {r.success ? (
+                                <td className="muted">OK</td>
+                              ) : (
+                                <Tooltip content={<CheckTip check={r} />}>
+                                  <td className="log-error">{humanizeCheckError(r.errorDetail)}</td>
+                                </Tooltip>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {canShowMore && (
+                      <div className="log-more">
+                        <button type="button" className="btn-ghost" disabled={loadingMore} onClick={handleShowMore}>
+                          {loadingMore ? 'Loading...' : 'Show older checks'}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
 
-          <section className="card">
-            <h3>Incidents for this site</h3>
-            {incidents.length === 0 ? (
-              <div className="empty-state">
-                No downtime recorded — this endpoint has stayed healthy.
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Status</th>
-                      <th>Opened</th>
-                      <th>Resolved</th>
-                      <th>Cause</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {incidents.map((inc) => (
-                      <tr key={inc.id}>
-                        <td>
-                          <span
-                            className={
-                              inc.status === 'OPEN' ? 'badge badge-down' : 'badge badge-up'
-                            }
-                          >
-                            {inc.status}
-                          </span>
-                        </td>
-                        <td className="mono" title={new Date(inc.openedAt).toLocaleString()}>
-                          {formatFriendlyDate(inc.openedAt)}
-                        </td>
-                        <td
-                          className="mono"
-                          title={inc.resolvedAt ? new Date(inc.resolvedAt).toLocaleString() : undefined}
-                        >
-                          {inc.resolvedAt ? formatFriendlyDate(inc.resolvedAt) : 'Ongoing'}
-                        </td>
-                        <td className="muted">{inc.lastError ?? '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+            {/* ── Side column ─────────────────────────────────────────────── */}
+            <aside className="detail-side">
+              <section className="card">
+                <div className="card-head">
+                  <h3>Server</h3>
+                </div>
+                <ServerMap monitor={monitor} />
+                <dl className="kv">
+                  <div>
+                    <dt>IP address</dt>
+                    <dd className="mono">{monitor.targetIp ?? 'Not resolved yet'}</dd>
+                  </div>
+                  <div>
+                    <dt>Location</dt>
+                    <dd>{locationLabel || 'Unknown'}</dd>
+                  </div>
+                  <div>
+                    <dt>Distance from probe</dt>
+                    <dd className="mono">{distanceKm != null ? `${distanceKm.toLocaleString()} km` : '—'}</dd>
+                  </div>
+                  <div>
+                    <dt>Probe</dt>
+                    <dd>Vienna (Azure Austria East)</dd>
+                  </div>
+                  <div>
+                    <dt>Monitoring since</dt>
+                    <dd>{new Date(monitor.createdAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}</dd>
+                  </div>
+                </dl>
+              </section>
+
+              <section className="card">
+                <div className="card-head">
+                  <h3>Recent incidents</h3>
+                </div>
+                {incidents.length === 0 ? (
+                  <EmptyState icon={ShieldCheck} tone="good" title="No downtime recorded">
+                    This endpoint has stayed healthy.
+                  </EmptyState>
+                ) : (
+                  <ul className="incident-list">
+                    {incidents.slice(0, 8).map((inc) => {
+                      const open = inc.status === 'OPEN';
+                      return (
+                        <li key={inc.id} className={`incident-item${open ? ' open' : ''}`}>
+                          <span className={`dot ${open ? 'dot-down' : 'dot-up'}`} aria-hidden="true" />
+                          <div className="incident-body">
+                            <div className="incident-top">
+                              <strong className={open ? 'text-down' : undefined}>
+                                {open ? 'Ongoing' : 'Resolved'}
+                              </strong>
+                              <span className="mono muted">
+                                {open ? 'down for ' : 'lasted '}
+                                {formatDuration(incidentDuration(inc, nowMs))}
+                              </span>
+                            </div>
+                            <Tooltip
+                              content={
+                                <div className="tip-body">
+                                  <div className="tip-title">Raw error</div>
+                                  <div className="mono tip-raw">{inc.lastError ?? 'Not recorded'}</div>
+                                </div>
+                              }
+                            >
+                              <div className="incident-cause" tabIndex={0}>
+                                {humanizeCheckError(inc.lastError)}
+                              </div>
+                            </Tooltip>
+                            <div className="incident-when mono">{friendlyDate(inc.openedAt)}</div>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            </aside>
+          </div>
         </>
       )}
+    </div>
+  );
+}
+
+function DetailSkeleton() {
+  return (
+    <div className="stack-lg" aria-busy="true" aria-label="Loading monitor history">
+      <div className="detail-stats">
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="stat-tile">
+            <span className="skeleton" style={{ width: '45%', height: 12 }} />
+            <span className="skeleton" style={{ width: '60%', height: 26 }} />
+            <span className="skeleton" style={{ width: '70%', height: 10 }} />
+          </div>
+        ))}
+      </div>
+      <div className="detail-layout">
+        <div className="detail-main">
+          <div className="card">
+            <span className="skeleton" style={{ width: '30%', height: 14 }} />
+            <span className="skeleton" style={{ width: '100%', height: 220, marginTop: 16 }} />
+          </div>
+        </div>
+        <div className="detail-side">
+          <div className="card">
+            <span className="skeleton" style={{ width: '100%', height: 160 }} />
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
