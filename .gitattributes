@@ -1,0 +1,24 @@
+# Normalize line endings for every clone (Windows, WSL, CI) regardless of
+# each machine's core.autocrlf setting. The repository always stores LF.
+
+# Default: detect text files and check them out with LF.
+# Linux tooling (bash, Docker, GitHub Actions) breaks on CRLF, e.g. ./mvnw
+# fails with "/bin/sh^M: bad interpreter".
+* text=auto eol=lf
+
+# Shell scripts must stay LF even if a tool misdetects them.
+mvnw text eol=lf
+*.sh text eol=lf
+
+# Windows-only scripts: cmd.exe mis-parses labels/goto in LF-only batch files.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files: never convert or diff as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.jar binary
