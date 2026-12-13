@@ -3,12 +3,14 @@ package com.pulseops.monitor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Data access layer for monitors.
@@ -62,4 +64,75 @@ public interface MonitorRepository extends JpaRepository<Monitor, Long> {
         FOR UPDATE SKIP LOCKED
         """, nativeQuery = true)
     List<Monitor> findClaimCandidates(@Param("now") Instant now, @Param("limit") int limit);
+
+    // ── Lease-guarded writes ──────────────────────────────────────────────────
+    //
+    // A check runs for seconds while users (pause/edit), other workers (lease reclaim)
+    // and "Check now" may change the same row. So the scheduler never saves its stale
+    // Monitor object back. It writes only its own columns, and only while it still owns
+    // the lease (WHERE claim_token = :token). 0 rows updated = lease lost or monitor
+    // deleted, and the caller must discard its result.
+
+    /**
+     * Claims one monitor for an on-demand check, unless another check holds a live lease.
+     * Paused monitors can still be checked on demand.
+     *
+     * @return 1 if claimed, 0 if a check is already running (or the monitor is not owned)
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+        UPDATE monitors
+           SET check_status = 'RUNNING', claim_token = :token, claimed_until = :leaseUntil
+         WHERE id = :id AND user_id = :userId
+           AND (check_status = 'IDLE' OR claimed_until <= :now)
+        """, nativeQuery = true)
+    int claimById(@Param("id") Long id, @Param("userId") Long userId, @Param("token") UUID token,
+                  @Param("leaseUntil") Instant leaseUntil, @Param("now") Instant now);
+
+    /**
+     * Records a check outcome and releases the lease in one statement.
+     * consecutive_failures is computed in SQL (no read-modify-write race), and
+     * next_check_at uses the *current* interval, so an edit made during the check counts.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+        UPDATE monitors
+           SET last_status          = :lastStatus,
+               last_checked_at      = :checkedAt,
+               last_response_ms     = :latencyMs,
+               consecutive_failures = CASE WHEN :success THEN 0 ELSE consecutive_failures + 1 END,
+               check_status         = 'IDLE',
+               claim_token          = NULL,
+               claimed_until        = NULL,
+               next_check_at        = CAST(:now AS timestamptz) + make_interval(mins => interval_minutes),
+               updated_at           = :now
+         WHERE id = :id AND claim_token = :token
+        """, nativeQuery = true)
+    int releaseWithResult(@Param("id") Long id, @Param("token") UUID token,
+                          @Param("success") boolean success, @Param("lastStatus") String lastStatus,
+                          @Param("checkedAt") Instant checkedAt, @Param("latencyMs") Integer latencyMs,
+                          @Param("now") Instant now);
+
+    /** Releases the lease without recording a result (error path). */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+        UPDATE monitors
+           SET check_status  = 'IDLE',
+               claim_token   = NULL,
+               claimed_until = NULL,
+               next_check_at = CAST(:now AS timestamptz) + make_interval(mins => interval_minutes),
+               updated_at    = :now
+         WHERE id = :id AND claim_token = :token
+        """, nativeQuery = true)
+    int release(@Param("id") Long id, @Param("token") UUID token, @Param("now") Instant now);
+
+    /** One-time GeoIP backfill for monitors created before V5; never overwrites existing data. */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query(value = """
+        UPDATE monitors
+           SET target_ip = :ip, geo_country = :country, geo_city = :city, geo_lat = :lat, geo_lon = :lon
+         WHERE id = :id AND target_ip IS NULL
+        """, nativeQuery = true)
+    int backfillGeo(@Param("id") Long id, @Param("ip") String ip, @Param("country") String country,
+                    @Param("city") String city, @Param("lat") Double lat, @Param("lon") Double lon);
 }

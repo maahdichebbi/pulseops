@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -29,7 +30,13 @@ import java.util.Set;
  *
  * 3. Max 5 redirect hops — prevents infinite redirect loops.
  *
- * 4. Timeout is per-monitor and configurable (1–30 seconds).
+ * 4. ONE overall deadline per check = the monitor's timeout (1–30 seconds), shared by
+ *    all redirect hops. Each hop only gets the time that is left. This keeps every check
+ *    well inside the scheduler's 90s lease (6 hops x full timeout could take 180s).
+ *
+ * 4b. Only the status line matters, so the body is never read. The request timeout
+ *    covers the wait for headers but NOT the body: a target that trickles an endless
+ *    body would otherwise pin a worker thread forever.
  *
  * 5. Result success = final status is 2xx or 3xx (after all redirects).
  *    4xx and 5xx count as DOWN.
@@ -80,6 +87,7 @@ public class HttpCheckExecutor {
 
     private CheckResult doCheck(Monitor monitor, Instant start) throws Exception {
         Duration timeout = Duration.ofSeconds(monitor.getTimeoutSeconds());
+        Instant deadline = start.plus(timeout);
         String currentUrl = monitor.getUrl();
         Set<String> visited = new HashSet<>();
         int hops = 0;
@@ -97,15 +105,23 @@ public class HttpCheckExecutor {
             // 2. Build and send the request using the original URI so TLS SNI,
             //    certificate hostname verification, and the Host header work natively.
             URI originalUri = URI.create(currentUrl);
+            Duration remaining = Duration.between(Instant.now(), deadline);
+            if (remaining.isNegative() || remaining.isZero()) {
+                return CheckResult.failure(monitor.getId(), null, elapsed(start),
+                        "Timed out after " + timeout.toSeconds() + "s (overall deadline across redirects)");
+            }
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(originalUri)
-                    .timeout(timeout)
+                    .timeout(remaining)
                     .header("User-Agent", "PulseOps-Monitor/1.0")
                     .GET()
                     .build();
 
-            HttpResponse<Void> response = httpClient.send(request,
-                    HttpResponse.BodyHandlers.discarding());
+            // ofInputStream() returns as soon as headers arrive; closing the stream without
+            // reading aborts the body download (discarding() would wait for the whole body).
+            HttpResponse<InputStream> response = httpClient.send(request,
+                    HttpResponse.BodyHandlers.ofInputStream());
+            response.body().close();
 
             int statusCode = response.statusCode();
             int latency = elapsed(start);

@@ -6,10 +6,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,31 +19,37 @@ import java.util.concurrent.Executors;
 /**
  * DB-driven scheduler that polls for monitors due for a check every 10 seconds.
  *
- * Design: single-tick polling with optimistic claims (no distributed lock needed).
- *
- * Claiming protocol:
- *   - SELECT monitors WHERE eligible LIMIT N FOR UPDATE SKIP LOCKED
- *   - SET check_status = 'RUNNING', claim_token = random UUID, claimed_until = now + 90s
- *   - Dispatch to thread pool
- *   - On completion: set check_status = 'IDLE', next_check_at = now + interval
+ * Claiming protocol (safe across threads and replicas):
+ *   - In ONE transaction: SELECT due monitors ... FOR UPDATE SKIP LOCKED, then mark them
+ *     RUNNING with a fresh claim_token and claimed_until = now + lease. The row locks are
+ *     held until commit, so two workers can never claim the same row.
+ *   - Dispatch to a bounded thread pool.
+ *   - On completion, ONE transaction records the result and releases the lease with a
+ *     targeted UPDATE ... WHERE claim_token = :myToken. The stale Monitor object loaded
+ *     at claim time is never saved back, so user edits made during the check survive.
  *
  * Crash recovery:
- *   - Any RUNNING monitor whose claimed_until has passed is eligible for reclaim
- *   - This handles JVM crashes, OOM kills, and unhandled exceptions in the worker
+ *   - A RUNNING monitor whose claimed_until has passed is eligible for reclaim.
+ *   - If the original worker finishes later, its release matches 0 rows (its token is
+ *     gone) and its result is discarded instead of clobbering the new owner.
  *
- * Phase 5 hook: processResult() has a clearly marked section for incident detection.
- * The scheduler does NOT throw from that point — incident logic failures must not
- * prevent the monitor from being reset to IDLE.
+ * Transactions are programmatic (TransactionTemplate) on purpose: tick() and runCheck()
+ * call these methods from inside this bean, and such self-calls bypass the proxy that
+ * implements @Transactional. That trap is exactly what made the original claim non-atomic.
  */
 @Component
 public class MonitorScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(MonitorScheduler.class);
 
-    /** Lease duration — if a worker holds a monitor longer than this, it is considered crashed. */
-    private static final int LEASE_SECONDS = 90;
+    /**
+     * Lease duration. Must exceed the longest possible check: the executor enforces one
+     * overall deadline of timeoutSeconds (max 30, DB-enforced) across all redirect hops,
+     * which leaves a wide margin for DNS resolution and the result write.
+     */
+    static final int LEASE_SECONDS = 90;
 
-    /** How many monitors to claim per tick — prevents one tick from starving others. */
+    /** How many monitors to claim per tick, so one tick cannot starve others. */
     private static final int BATCH_SIZE = 10;
 
     private final MonitorRepository      monitorRepository;
@@ -50,8 +58,9 @@ public class MonitorScheduler {
     private final IncidentService        incidentService;
     private final SsrfValidator          ssrfValidator;
     private final GeoIpService           geoIpService;
+    private final TransactionTemplate    tx;
 
-    /** Bounded thread pool — prevents unbounded parallelism under load. */
+    /** Bounded thread pool, so load cannot create unbounded parallelism. */
     private final ExecutorService threadPool;
 
     public MonitorScheduler(MonitorRepository monitorRepository,
@@ -59,13 +68,15 @@ public class MonitorScheduler {
                             HttpCheckExecutor executor,
                             IncidentService incidentService,
                             SsrfValidator ssrfValidator,
-                            GeoIpService geoIpService) {
+                            GeoIpService geoIpService,
+                            PlatformTransactionManager transactionManager) {
         this.monitorRepository     = monitorRepository;
         this.checkResultRepository = checkResultRepository;
         this.executor              = executor;
         this.incidentService       = incidentService;
         this.ssrfValidator         = ssrfValidator;
         this.geoIpService          = geoIpService;
+        this.tx                    = new TransactionTemplate(transactionManager);
         this.threadPool            = Executors.newFixedThreadPool(10);
     }
 
@@ -76,15 +87,10 @@ public class MonitorScheduler {
 
     // ── Scheduler tick ────────────────────────────────────────────────────────
 
-    /**
-     * Runs every 10 seconds.
-     * Claims due monitors and dispatches them to the thread pool.
-     * Does NOT block waiting for checks to complete.
-     */
+    /** Claims due monitors and dispatches them; does not wait for checks to finish. */
     @Scheduled(fixedDelay = 10_000)
     public void tick() {
-        List<Monitor> claimed = claimDueMonitors();
-        for (Monitor monitor : claimed) {
+        for (Monitor monitor : claimDueMonitors()) {
             threadPool.submit(() -> runCheck(monitor));
         }
     }
@@ -92,109 +98,118 @@ public class MonitorScheduler {
     // ── Claim ─────────────────────────────────────────────────────────────────
 
     /**
-     * Claims up to BATCH_SIZE monitors in a single transaction.
-     * Includes both normally-due monitors (IDLE, next_check_at <= now)
-     * and crash-recovered monitors (RUNNING, claimed_until <= now).
+     * Claims up to BATCH_SIZE monitors: due IDLE ones plus RUNNING ones whose lease expired.
+     * The SELECT ... FOR UPDATE SKIP LOCKED locks are held until this transaction commits.
      */
-    @Transactional
-    public List<Monitor> claimDueMonitors() {
-        Instant now = Instant.now();
-        Instant lease = now.plusSeconds(LEASE_SECONDS);
-        UUID token = UUID.randomUUID();
+    List<Monitor> claimDueMonitors() {
+        return tx.execute(status -> {
+            Instant now = Instant.now();
+            Instant lease = now.plusSeconds(LEASE_SECONDS);
+            UUID token = UUID.randomUUID();
 
-        // Load candidates: due IDLE monitors + expired RUNNING (crashed workers)
-        List<Monitor> candidates = monitorRepository
-                .findClaimCandidates(now, BATCH_SIZE);
-
-        for (Monitor m : candidates) {
-            m.setCheckStatus(Monitor.CheckStatus.RUNNING);
-            m.setClaimToken(token);
-            m.setClaimedUntil(lease);
-        }
-
-        return monitorRepository.saveAll(candidates);
+            List<Monitor> candidates = monitorRepository.findClaimCandidates(now, BATCH_SIZE);
+            for (Monitor m : candidates) {
+                m.setCheckStatus(Monitor.CheckStatus.RUNNING);
+                m.setClaimToken(token);
+                m.setClaimedUntil(lease);
+            }
+            return monitorRepository.saveAll(candidates);
+        });
     }
 
-    // ── Execute + process ─────────────────────────────────────────────────────
+    /**
+     * Claims one owned monitor for an on-demand check.
+     * Empty if a check already holds a live lease on it.
+     */
+    Optional<Monitor> claimForImmediateCheck(Long monitorId, Long userId) {
+        return tx.execute(status -> {
+            Instant now = Instant.now();
+            int claimed = monitorRepository.claimById(
+                    monitorId, userId, UUID.randomUUID(), now.plusSeconds(LEASE_SECONDS), now);
+            return claimed == 1 ? monitorRepository.findById(monitorId) : Optional.<Monitor>empty();
+        });
+    }
 
-    /** Run the HTTP check and persist the result. Called from the thread pool. */
-    private void runCheck(Monitor monitor) {
-        CheckResult result = executor.execute(monitor);
+    // ── Execute + complete ────────────────────────────────────────────────────
+
+    /**
+     * Runs the HTTP check for a monitor this worker has claimed, then records the result.
+     * Runs outside any transaction: the network call must never hold a DB connection.
+     *
+     * @return the monitor's fresh state, or empty if the lease was lost (result discarded)
+     */
+    Optional<Monitor> runCheck(Monitor claimed) {
+        CheckResult result = executor.execute(claimed);   // never throws
         try {
-            processResult(monitor, result);
+            backfillGeoIfMissing(claimed);
+            return complete(claimed, result);
         } catch (Exception e) {
-            log.error("Error processing result for monitor {}: {}", monitor.getId(), e.getMessage(), e);
-            // Still reset the monitor to IDLE so the scheduler doesn't consider it stuck
-            safeReset(monitor);
+            log.error("Error recording result for monitor {}: {}", claimed.getId(), e.getMessage(), e);
+            releaseQuietly(claimed);
+            return Optional.empty();
         }
     }
 
-    @Transactional
-    public void processResult(Monitor monitor, CheckResult result) {
-        // 1. Persist the check result
-        checkResultRepository.save(result);
+    private Optional<Monitor> complete(Monitor claimed, CheckResult result) {
+        Optional<Monitor> updated = tx.execute(status -> {
+            Instant now = Instant.now();
+            int owned = monitorRepository.releaseWithResult(
+                    claimed.getId(), claimed.getClaimToken(),
+                    result.isSuccess(),
+                    (result.isSuccess() ? Monitor.LastStatus.UP : Monitor.LastStatus.DOWN).name(),
+                    result.getCheckedAt(), result.getLatencyMs(), now);
+            if (owned == 0) {
+                return Optional.<Monitor>empty();
+            }
+            checkResultRepository.save(result);
+            return monitorRepository.findById(claimed.getId());
+        });
 
-        // 2. Update denormalized snapshot on the monitor row (powers fast list queries)
-        monitor.setLastCheckedAt(result.getCheckedAt());
-        monitor.setLastResponseMs(result.getLatencyMs());
-
-        if (result.isSuccess()) {
-            monitor.setLastStatus(Monitor.LastStatus.UP);
-            monitor.setConsecutiveFailures(0);
-        } else {
-            monitor.setLastStatus(Monitor.LastStatus.DOWN);
-            monitor.setConsecutiveFailures(monitor.getConsecutiveFailures() + 1);
+        if (updated.isEmpty()) {
+            log.warn("Discarded result for monitor {}: lease lost (reclaimed after expiry, or monitor deleted)",
+                    claimed.getId());
+            return Optional.empty();
         }
 
-        // ── Incident detection (never prevents lease release) ─────────────────
+        // Incident detection runs after the result is committed, in its own transaction.
+        // It sees the fresh consecutive_failures and current threshold. If it fails, the
+        // next check re-evaluates the same state, so a missed transition self-heals.
         try {
-            incidentService.handleCheckResult(monitor, result);
+            incidentService.handleCheckResult(updated.get(), result);
         } catch (Exception e) {
-            log.error("Incident handling failed for monitor {}: {}",
-                    monitor.getId(), e.getMessage(), e);
+            log.error("Incident handling failed for monitor {}: {}", claimed.getId(), e.getMessage(), e);
         }
-
-        // 3. Backfill GeoIP once for monitors created before V5
-        if (monitor.getTargetIp() == null) {
-            backfillGeoIfPossible(monitor);
-        }
-
-        // 4. Release the lease and schedule the next check
-        monitor.setCheckStatus(Monitor.CheckStatus.IDLE);
-        monitor.setClaimToken(null);
-        monitor.setClaimedUntil(null);
-        monitor.setNextCheckAt(Instant.now().plusSeconds(monitor.getIntervalMinutes() * 60L));
-
-        monitorRepository.save(monitor);
+        return updated;
     }
 
-    private void backfillGeoIfPossible(Monitor monitor) {
+    private void releaseQuietly(Monitor claimed) {
+        try {
+            tx.executeWithoutResult(status ->
+                    monitorRepository.release(claimed.getId(), claimed.getClaimToken(), Instant.now()));
+        } catch (Exception e) {
+            // The lease expires on its own and the monitor is reclaimed; nothing is stuck forever.
+            log.error("Failed to release lease for monitor {}: {}", claimed.getId(), e.getMessage());
+        }
+    }
+
+    /** Backfills GeoIP once for monitors created before V5. Network I/O, so outside transactions. */
+    private void backfillGeoIfMissing(Monitor monitor) {
+        if (monitor.getTargetIp() != null) {
+            return;
+        }
         try {
             var addresses = ssrfValidator.resolveAndValidate(monitor.getUrl());
             if (addresses.isEmpty()) return;
             String ip = addresses.get(0).getHostAddress();
-            monitor.setTargetIp(ip);
-            geoIpService.lookup(ip).ifPresent(geo -> {
-                monitor.setGeoCountry(geo.country());
-                monitor.setGeoCity(geo.city());
-                monitor.setGeoLat(geo.lat());
-                monitor.setGeoLon(geo.lon());
-            });
+            var geo = geoIpService.lookup(ip);
+            tx.executeWithoutResult(status -> monitorRepository.backfillGeo(
+                    monitor.getId(), ip,
+                    geo.map(GeoIpService.GeoLocation::country).orElse(null),
+                    geo.map(GeoIpService.GeoLocation::city).orElse(null),
+                    geo.map(GeoIpService.GeoLocation::lat).orElse(null),
+                    geo.map(GeoIpService.GeoLocation::lon).orElse(null)));
         } catch (Exception e) {
             log.debug("GeoIP backfill skipped for monitor {}: {}", monitor.getId(), e.getMessage());
-        }
-    }
-
-    @Transactional
-    public void safeReset(Monitor monitor) {
-        try {
-            monitor.setCheckStatus(Monitor.CheckStatus.IDLE);
-            monitor.setClaimToken(null);
-            monitor.setClaimedUntil(null);
-            monitor.setNextCheckAt(Instant.now().plusSeconds(monitor.getIntervalMinutes() * 60L));
-            monitorRepository.save(monitor);
-        } catch (Exception e) {
-            log.error("Failed to reset monitor {} to IDLE: {}", monitor.getId(), e.getMessage());
         }
     }
 }

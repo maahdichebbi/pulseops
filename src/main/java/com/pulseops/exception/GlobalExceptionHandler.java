@@ -61,6 +61,14 @@ public class GlobalExceptionHandler {
         return ResponseEntity.badRequest().body(body);
     }
 
+    /** 409 — a check is already running for this monitor (lease held). */
+    @ExceptionHandler(CheckInProgressException.class)
+    public ResponseEntity<ApiError> handleCheckInProgress(CheckInProgressException ex,
+                                                          HttpServletRequest request) {
+        ApiError body = ApiError.of(409, "Conflict", ex.getMessage(), request.getRequestURI());
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
     /** 409 — Duplicate email. */
     @ExceptionHandler(DuplicateEmailException.class)
     public ResponseEntity<ApiError> handleDuplicateEmail(DuplicateEmailException ex,

@@ -1,5 +1,6 @@
 package com.pulseops.monitor;
 
+import com.pulseops.exception.CheckInProgressException;
 import com.pulseops.exception.QuotaExceededException;
 import com.pulseops.exception.ResourceNotFoundException;
 import org.springframework.data.domain.Page;
@@ -23,20 +24,17 @@ public class MonitorService {
     private final CheckResultRepository checkResultRepository;
     private final SsrfValidator ssrfValidator;
     private final GeoIpService geoIpService;
-    private final HttpCheckExecutor executor;
     private final MonitorScheduler monitorScheduler;
 
     public MonitorService(MonitorRepository monitorRepository,
                           CheckResultRepository checkResultRepository,
                           SsrfValidator ssrfValidator,
                           GeoIpService geoIpService,
-                          HttpCheckExecutor executor,
                           MonitorScheduler monitorScheduler) {
         this.monitorRepository     = monitorRepository;
         this.checkResultRepository = checkResultRepository;
         this.ssrfValidator         = ssrfValidator;
         this.geoIpService          = geoIpService;
-        this.executor              = executor;
         this.monitorScheduler      = monitorScheduler;
     }
 
@@ -178,18 +176,28 @@ public class MonitorService {
         }
     }
 
-    /** Apply all mutable fields from a create/update request to the entity. */
     /**
-     * Execute an immediate on-demand HTTP check for the owned monitor
-     * outside a long-running DB transaction, then persist result + incident state.
+     * Execute an immediate on-demand HTTP check for the owned monitor.
+     *
+     * Uses the same lease as the scheduler, so a manual check can never run alongside a
+     * scheduled one and overwrite its state. Runs outside a transaction so the network
+     * call never holds a DB connection.
+     *
+     * @throws ResourceNotFoundException if the monitor is missing or not owned (404)
+     * @throws CheckInProgressException  if a check is already running (409)
      */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public MonitorResponse checkNow(Long id, Long userId) {
-        Monitor monitor = findOwned(id, userId);
-        CheckResult result = executor.execute(monitor);
-        monitorScheduler.processResult(monitor, result);
-        return MonitorResponse.from(monitor);
+        findOwned(id, userId); // 404 before 409: never reveal anything about others' monitors
+        Monitor claimed = monitorScheduler.claimForImmediateCheck(id, userId)
+                .orElseThrow(() -> new CheckInProgressException(
+                        "A check is already running for this monitor. Try again in a few seconds."));
+        return monitorScheduler.runCheck(claimed)
+                .map(MonitorResponse::from)
+                .orElseGet(() -> MonitorResponse.from(findOwned(id, userId)));
     }
+
+    /** Apply all mutable fields from a create/update request to the entity. */
 
     private void applyRequest(Monitor monitor, CreateMonitorRequest req) {
         monitor.setName(req.name());

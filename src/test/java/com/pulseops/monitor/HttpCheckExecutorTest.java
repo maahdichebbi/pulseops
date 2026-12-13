@@ -7,7 +7,18 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.Executors;
+
+import com.sun.net.httpserver.HttpServer;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
@@ -107,6 +118,103 @@ class HttpCheckExecutorTest {
             assertThat(result.getLatencyMs()).isNotNull();
         } finally {
             server.stop(0);
+        }
+    }
+
+    // ── Overall deadline (lease safety) ───────────────────────────────────────
+
+    /**
+     * Every hop of a redirect chain shares ONE deadline = the monitor's timeout.
+     * Previously each hop got the full timeout, so 6 hops x 30s could outlive the
+     * scheduler's 90s lease and let a second worker run the same monitor.
+     */
+    @Test
+    void execute_slowRedirectChain_failsWithinOverallTimeout() throws Exception {
+        HttpServer server = startServer();
+        server.createContext("/hop", exchange -> {
+            int n = Integer.parseInt(exchange.getRequestURI().getPath().substring("/hop/".length()));
+            sleep(700);
+            if (n < 5) {
+                exchange.getResponseHeaders().add("Location", "/hop/" + (n + 1));
+                exchange.sendResponseHeaders(302, -1);
+            } else {
+                exchange.sendResponseHeaders(200, -1);
+            }
+            exchange.close();
+        });
+
+        try {
+            allowAllUrls();
+            Monitor monitor = monitorFor(server, "/hop/0", 2);   // 6 hops x 700ms = 4.2s > 2s
+
+            CheckResult result = executor.execute(monitor);
+
+            assertThat(result.isSuccess()).isFalse();
+            assertThat(result.getLatencyMs()).as("total time across all hops").isLessThan(3_000);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * A target that sends headers and then trickles its body forever must not pin a
+     * worker thread: the verdict depends only on the status line, so the executor must
+     * stop reading once headers arrive. (The request timeout does not cover the body.)
+     */
+    @Test
+    void execute_endlessSlowBody_returnsOnceHeadersArrive() throws Exception {
+        HttpServer server = startServer();
+        server.createContext("/drip", exchange -> {
+            exchange.sendResponseHeaders(200, 0);              // chunked, never-ending body
+            try (OutputStream body = exchange.getResponseBody()) {
+                for (int i = 0; i < 100; i++) {                // ~20s of dripping
+                    body.write('x');
+                    body.flush();
+                    sleep(200);
+                }
+            } catch (IOException clientWentAway) {
+                // expected once the executor stops reading
+            }
+        });
+
+        try {
+            allowAllUrls();
+            Monitor monitor = monitorFor(server, "/drip", 2);
+
+            CheckResult result = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> executor.execute(monitor));
+
+            assertThat(result.isSuccess()).isTrue();
+            assertThat(result.getStatusCode()).isEqualTo(200);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static HttpServer startServer() throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.start();
+        return server;
+    }
+
+    private void allowAllUrls() throws Exception {
+        when(ssrfValidator.resolveAndValidate(anyString()))
+                .thenReturn(List.of(InetAddress.getByName("127.0.0.1")));
+    }
+
+    private static Monitor monitorFor(HttpServer server, String path, int timeoutSeconds) {
+        Monitor monitor = new Monitor();
+        monitor.setUrl("http://127.0.0.1:" + server.getAddress().getPort() + path);
+        monitor.setTimeoutSeconds(timeoutSeconds);
+        return monitor;
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }
